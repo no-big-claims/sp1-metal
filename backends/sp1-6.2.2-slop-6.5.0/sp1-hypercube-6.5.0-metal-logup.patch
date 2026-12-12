@@ -1,0 +1,651 @@
+diff --git a/Cargo.toml b/Cargo.toml
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -64,6 +64,12 @@ features = [
+ [dependencies.itertools]
+ version = "0.14.0"
+ 
++[dependencies.metal-koalabear-logup]
++path = "__SP1_METAL_LOGUP_CRATE__"
++
++[dependencies.metal-koalabear-air]
++path = "__SP1_METAL_AIR_CRATE__"
++
+ [dependencies.num-bigint]
+ version = "0.4.6"
+ default-features = false
+diff --git a/src/logup_gkr/logup_poly.rs b/src/logup_gkr/logup_poly.rs
+--- a/src/logup_gkr/logup_poly.rs
++++ b/src/logup_gkr/logup_poly.rs
+@@ -1,9 +1,18 @@
+-use std::sync::Arc;
++use std::{
++    any::TypeId,
++    cell::RefCell,
++    mem::{align_of, size_of},
++    sync::Arc,
++    time::Instant,
++};
+ 
++use metal_koalabear_logup::{Ext4 as MetalExt4, MetalLogupReducer};
+ use rayon::prelude::*;
+ use slop_algebra::{
+-    interpolate_univariate_polynomial, ExtensionField, Field, UnivariatePolynomial,
++    extension::BinomialExtensionField, interpolate_univariate_polynomial, ExtensionField, Field,
++    UnivariatePolynomial,
+ };
++use slop_koala_bear::KoalaBear;
+ use slop_multilinear::{Mle, Point};
+ use slop_sumcheck::{ComponentPoly, SumcheckPoly, SumcheckPolyBase, SumcheckPolyFirstRound};
+ 
+@@ -35,6 +44,116 @@ pub enum PolynomialLayer<F, EF> {
+     InteractionLayer(InteractionLayer<F, EF>),
+ }
+ 
++type KoalaBearExt4 = BinomialExtensionField<KoalaBear, 4>;
++
++thread_local! {
++    static METAL_LOGUP_REDUCER: RefCell<Option<Result<MetalLogupReducer, String>>> =
++        const { RefCell::new(None) };
++}
++
++#[allow(clippy::too_many_arguments)]
++fn metal_reduce_circuit_chip<F: Field, K: ExtensionField<F>>(
++    numerator_0: &[F],
++    numerator_1: &[F],
++    denominator_0: &[K],
++    denominator_1: &[K],
++    eq_interaction: &[K],
++    eq_row: &[K],
++    width: usize,
++    lambda: K,
++) -> Option<(K, K, K)> {
++    if std::env::var("SP1_METAL_LOGUP_GKR").as_deref() != Ok("1")
++        || TypeId::of::<K>() != TypeId::of::<KoalaBearExt4>()
++        || (TypeId::of::<F>() != TypeId::of::<KoalaBear>()
++            && TypeId::of::<F>() != TypeId::of::<KoalaBearExt4>())
++    {
++        return None;
++    }
++    let minimum_values = std::env::var("SP1_METAL_LOGUP_MIN_VALUES")
++        .ok()
++        .and_then(|value| value.parse().ok())
++        .unwrap_or(1 << 16);
++    if numerator_0.len() < minimum_values {
++        return None;
++    }
++
++    assert_eq!(size_of::<K>(), size_of::<MetalExt4>());
++    assert_eq!(align_of::<K>(), align_of::<MetalExt4>());
++    let denominator_0 = unsafe { cast_slice::<K, MetalExt4>(denominator_0) };
++    let denominator_1 = unsafe { cast_slice::<K, MetalExt4>(denominator_1) };
++    let eq_interaction = unsafe { cast_slice::<K, MetalExt4>(eq_interaction) };
++    let eq_row = unsafe { cast_slice::<K, MetalExt4>(eq_row) };
++    let lambda = unsafe { std::mem::transmute_copy::<K, MetalExt4>(&lambda) };
++    let is_base = TypeId::of::<F>() == TypeId::of::<KoalaBear>();
++    let debug_log = std::env::var("SP1_METAL_DEBUG").as_deref() == Ok("1");
++    let started = Instant::now();
++    let reduced = METAL_LOGUP_REDUCER
++        .with(|slot| {
++            let mut state = slot.borrow_mut();
++            let reducer = state.get_or_insert_with(|| {
++                MetalLogupReducer::new().map_err(|error| error.to_string())
++            });
++            let reducer = reducer.as_ref().map_err(Clone::clone)?;
++            if is_base {
++                assert_eq!(size_of::<F>(), size_of::<u32>());
++                assert_eq!(align_of::<F>(), align_of::<u32>());
++                let numerator_0 = unsafe { cast_slice::<F, u32>(numerator_0) };
++                let numerator_1 = unsafe { cast_slice::<F, u32>(numerator_1) };
++                reducer.reduce_base_numerators(
++                    numerator_0,
++                    numerator_1,
++                    denominator_0,
++                    denominator_1,
++                    eq_interaction,
++                    eq_row,
++                    width,
++                    lambda,
++                )
++            } else {
++                assert_eq!(size_of::<F>(), size_of::<MetalExt4>());
++                assert_eq!(align_of::<F>(), align_of::<MetalExt4>());
++                let numerator_0 = unsafe { cast_slice::<F, MetalExt4>(numerator_0) };
++                let numerator_1 = unsafe { cast_slice::<F, MetalExt4>(numerator_1) };
++                reducer.reduce_extension_numerators(
++                    numerator_0,
++                    numerator_1,
++                    denominator_0,
++                    denominator_1,
++                    eq_interaction,
++                    eq_row,
++                    width,
++                    lambda,
++                )
++            }
++            .map_err(|error| error.to_string())
++        })
++        .unwrap_or_else(|error| {
++            panic!("SP1 Metal logup/GKR failed; CPU fallback is forbidden: {error}")
++        });
++    if debug_log {
++        eprintln!(
++            "[sp1-metal] logup/GKR kind={} values={} width={} time={:.3}s",
++            if is_base { "base" } else { "extension" },
++            numerator_0.len(),
++            width,
++            started.elapsed().as_secs_f64(),
++        );
++    }
++    Some(unsafe {
++        (
++            std::mem::transmute_copy::<MetalExt4, K>(&reduced[0]),
++            std::mem::transmute_copy::<MetalExt4, K>(&reduced[1]),
++            std::mem::transmute_copy::<MetalExt4, K>(&reduced[2]),
++        )
++    })
++}
++
++unsafe fn cast_slice<T, U>(values: &[T]) -> &[U] {
++    assert_eq!(size_of::<T>(), size_of::<U>());
++    assert_eq!(align_of::<T>(), align_of::<U>());
++    std::slice::from_raw_parts(values.as_ptr().cast(), values.len())
++}
++
+ impl<F: Field, EF: ExtensionField<F>> SumcheckPolyBase for LogupRoundPolynomial<F, EF> {
+     fn num_variables(&self) -> u32 {
+         self.eq_row.num_variables() + self.eq_interaction.num_variables()
+@@ -338,8 +457,20 @@ impl<K: ExtensionField<F>, F: Field> SumcheckPolyFirstRound<K> for LogupRoundPol
+                         // );
+                         let denominator_0_inner = denominator_0.inner().as_ref().unwrap();
+                         let denominator_1_inner = denominator_1.inner().as_ref().unwrap();
+-                        let (eval_0_chip, eval_half_chip, eq_sum_chip) =
+-                            inner
++                        let metal_evaluations = metal_reduce_circuit_chip(
++                            inner.guts().as_slice(),
++                            numerator_1_inner.guts().as_slice(),
++                            denominator_0_inner.guts().as_slice(),
++                            denominator_1_inner.guts().as_slice(),
++                            &eq_interaction.guts().as_slice()[interaction_offset
++                                ..interaction_offset + numerator_0.num_polynomials()],
++                            eq_row.guts().as_slice(),
++                            numerator_0.num_polynomials(),
++                            lambda,
++                        );
++                        let (eval_0_chip, eval_half_chip, eq_sum_chip) = metal_evaluations
++                            .unwrap_or_else(|| {
++                                inner
+                                 .guts()
+                                 .as_slice()
+                                 .par_chunks(2 * numerator_0.num_polynomials())
+@@ -504,7 +635,8 @@ impl<K: ExtensionField<F>, F: Field> SumcheckPolyFirstRound<K> for LogupRoundPol
+                                     |(y_0_acc, y_half_acc, eq_sum_acc), (y_0, y_half, eq_sum)| {
+                                         (y_0_acc + y_0, y_half_acc + y_half, eq_sum_acc + eq_sum)
+                                     },
+-                                );
++                                )
++                            });
+                         eval_0 += eval_0_chip;
+                         eval_half += eval_half_chip;
+                         eq_sum += eq_sum_chip;
+diff --git a/src/prover/zerocheck/metal.rs b/src/prover/zerocheck/metal.rs
+new file mode 100644
+--- /dev/null
++++ b/src/prover/zerocheck/metal.rs
+@@ -0,0 +1,376 @@
++use std::{
++    any::TypeId,
++    cell::RefCell,
++    collections::{BTreeMap, HashMap},
++    mem::{align_of, size_of},
++    rc::Rc,
++    time::Instant,
++};
++
++use metal_koalabear_air::{AirTerm, Ext4 as MetalExt4, MetalAirReducer};
++use slop_air::Air;
++use slop_algebra::{extension::BinomialExtensionField, ExtensionField, Field};
++use slop_koala_bear::KoalaBear;
++use slop_multilinear::{Mle, PaddedMle};
++use slop_uni_stark::{get_symbolic_constraints, Entry, SymbolicAirBuilder, SymbolicExpression};
++
++use crate::{air::MachineAir, PROOF_MAX_NUM_PVS};
++
++type KoalaBearExt4 = BinomialExtensionField<KoalaBear, 4>;
++
++thread_local! {
++    static METAL_AIR_REDUCER: RefCell<Option<Result<MetalAirReducer, String>>> =
++        const { RefCell::new(None) };
++}
++
++#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
++struct Monomial {
++    variables: [u32; 3],
++    degree: u8,
++}
++
++impl Monomial {
++    const fn constant() -> Self {
++        Self { variables: [0; 3], degree: 0 }
++    }
++
++    fn variable(index: usize) -> Result<Self, String> {
++        let index = u32::try_from(index).map_err(|_| "AIR column index exceeds u32")?;
++        Ok(Self { variables: [index, 0, 0], degree: 1 })
++    }
++
++    fn multiply(self, rhs: Self) -> Result<Self, String> {
++        let degree = self.degree as usize + rhs.degree as usize;
++        if degree > 3 {
++            return Err(format!("AIR monomial degree {degree} exceeds three"));
++        }
++        let mut values = [0; 3];
++        values[..self.degree as usize]
++            .copy_from_slice(&self.variables[..self.degree as usize]);
++        values[self.degree as usize..degree]
++            .copy_from_slice(&rhs.variables[..rhs.degree as usize]);
++        values[..degree].sort_unstable();
++        Ok(Self { variables: values, degree: degree as u8 })
++    }
++}
++
++#[derive(Clone, Debug)]
++struct Polynomial<F>(BTreeMap<Monomial, F>);
++
++impl<F: Field> Polynomial<F> {
++    fn constant(value: F) -> Self {
++        let mut terms = BTreeMap::new();
++        if value != F::zero() {
++            terms.insert(Monomial::constant(), value);
++        }
++        Self(terms)
++    }
++
++    fn variable(index: usize) -> Result<Self, String> {
++        Ok(Self(BTreeMap::from([(Monomial::variable(index)?, F::one())])))
++    }
++
++    fn add(mut self, rhs: Self) -> Self {
++        for (monomial, coefficient) in rhs.0 {
++            *self.0.entry(monomial).or_insert(F::zero()) += coefficient;
++        }
++        self.0.retain(|_, coefficient| *coefficient != F::zero());
++        self
++    }
++
++    fn subtract(mut self, rhs: Self) -> Self {
++        for (monomial, coefficient) in rhs.0 {
++            *self.0.entry(monomial).or_insert(F::zero()) -= coefficient;
++        }
++        self.0.retain(|_, coefficient| *coefficient != F::zero());
++        self
++    }
++
++    fn negate(mut self) -> Self {
++        for coefficient in self.0.values_mut() {
++            *coefficient = -*coefficient;
++        }
++        self
++    }
++
++    fn multiply(self, rhs: Self, maximum_terms: usize) -> Result<Self, String> {
++        let mut terms = BTreeMap::new();
++        for (lhs_monomial, lhs_coefficient) in self.0 {
++            for (rhs_monomial, rhs_coefficient) in &rhs.0 {
++                let monomial = lhs_monomial.multiply(*rhs_monomial)?;
++                *terms.entry(monomial).or_insert(F::zero()) +=
++                    lhs_coefficient * *rhs_coefficient;
++            }
++            if terms.len() > maximum_terms {
++                return Err(format!(
++                    "expanded AIR program exceeds {maximum_terms} transient terms"
++                ));
++            }
++        }
++        terms.retain(|_, coefficient| *coefficient != F::zero());
++        Ok(Self(terms))
++    }
++}
++
++fn polynomial_from_expression<F: Field>(
++    expression: &SymbolicExpression<F>,
++    public_values: &[F],
++    maximum_terms: usize,
++    memo: &mut HashMap<usize, Polynomial<F>>,
++) -> Result<Polynomial<F>, String> {
++    match expression {
++        SymbolicExpression::Variable(variable) => match variable.entry {
++            Entry::Main { offset: 0 } => Polynomial::variable(variable.index),
++            Entry::Public => public_values
++                .get(variable.index)
++                .copied()
++                .map(Polynomial::constant)
++                .ok_or_else(|| format!("public value {} is out of bounds", variable.index)),
++            Entry::Main { offset } => {
++                Err(format!("AIR main-row offset {offset} is not supported by zerocheck"))
++            }
++            Entry::Preprocessed { .. } => {
++                Err("preprocessed AIR variable is not eligible for Metal yet".into())
++            }
++            Entry::Permutation { .. } | Entry::Challenge => {
++                Err("permutation/challenge AIR variable is not eligible for Metal".into())
++            }
++        },
++        SymbolicExpression::Constant(value) => Ok(Polynomial::constant(*value)),
++        SymbolicExpression::Add { x, y, .. } => Ok(polynomial_from_rc(
++            x,
++            public_values,
++            maximum_terms,
++            memo,
++        )?
++        .add(polynomial_from_rc(y, public_values, maximum_terms, memo)?)),
++        SymbolicExpression::Sub { x, y, .. } => Ok(polynomial_from_rc(
++            x,
++            public_values,
++            maximum_terms,
++            memo,
++        )?
++        .subtract(polynomial_from_rc(y, public_values, maximum_terms, memo)?)),
++        SymbolicExpression::Neg { x, .. } => {
++            Ok(polynomial_from_rc(x, public_values, maximum_terms, memo)?.negate())
++        }
++        SymbolicExpression::Mul { x, y, .. } => {
++            polynomial_from_rc(x, public_values, maximum_terms, memo)?.multiply(
++                polynomial_from_rc(y, public_values, maximum_terms, memo)?,
++                maximum_terms,
++            )
++        }
++        SymbolicExpression::IsFirstRow
++        | SymbolicExpression::IsLastRow
++        | SymbolicExpression::IsTransition => {
++            Err("row-selector AIR expression is not eligible for hypercube zerocheck".into())
++        }
++    }
++}
++
++fn polynomial_from_rc<F: Field>(
++    expression: &Rc<SymbolicExpression<F>>,
++    public_values: &[F],
++    maximum_terms: usize,
++    memo: &mut HashMap<usize, Polynomial<F>>,
++) -> Result<Polynomial<F>, String> {
++    let shared = Rc::strong_count(expression) > 1;
++    let key = Rc::as_ptr(expression) as usize;
++    if shared {
++        if let Some(polynomial) = memo.get(&key) {
++            return Ok(polynomial.clone());
++        }
++    }
++    let polynomial =
++        polynomial_from_expression(expression, public_values, maximum_terms, memo)?;
++    if shared {
++        memo.insert(key, polynomial.clone());
++    }
++    Ok(polynomial)
++}
++
++/// A proof-local AIR program. It is generated from the symbolic constraints in
++/// memory, uploaded as data, and dropped with the zerocheck prover.
++pub(super) struct MetalAirProgram {
++    chip_name: String,
++    terms: Vec<AirTerm>,
++}
++
++impl MetalAirProgram {
++    pub(super) fn compile<F, EF, A>(
++        air: &A,
++        public_values: &[F],
++        powers_of_alpha: &[EF],
++    ) -> Option<Self>
++    where
++        F: Field,
++        EF: ExtensionField<F>,
++        A: Air<SymbolicAirBuilder<F>> + MachineAir<F>,
++    {
++        if std::env::var("SP1_METAL_AIR_ZEROCHECK").as_deref() != Ok("1")
++            || TypeId::of::<F>() != TypeId::of::<KoalaBear>()
++            || TypeId::of::<EF>() != TypeId::of::<KoalaBearExt4>()
++            || air.preprocessed_width() != 0
++        {
++            return None;
++        }
++        let maximum_terms = std::env::var("SP1_METAL_AIR_MAX_TERMS")
++            .ok()
++            .and_then(|value| value.parse().ok())
++            .unwrap_or(1 << 16);
++        let constraints =
++            get_symbolic_constraints(air, air.preprocessed_width(), PROOF_MAX_NUM_PVS);
++        assert_eq!(
++            constraints.len(),
++            powers_of_alpha.len(),
++            "SP1 Metal AIR chip={} constraint/folding-power mismatch; CPU fallback is forbidden",
++            air.name(),
++        );
++        let mut combined = BTreeMap::<Monomial, EF>::new();
++        let mut memo = HashMap::new();
++        for (constraint, alpha_power) in constraints.iter().zip(powers_of_alpha) {
++            let polynomial = match polynomial_from_expression(
++                constraint,
++                public_values,
++                maximum_terms,
++                &mut memo,
++            ) {
++                Ok(polynomial) => polynomial,
++                Err(error) => panic!(
++                    "SP1 Metal AIR chip={} compilation failed; CPU fallback is forbidden: {error}",
++                    air.name(),
++                ),
++            };
++            for (monomial, coefficient) in polynomial.0 {
++                *combined.entry(monomial).or_insert(EF::zero()) += *alpha_power * coefficient;
++            }
++            assert!(
++                combined.len() <= maximum_terms,
++                "SP1 Metal AIR chip={} exceeds {} transient terms; CPU fallback is forbidden",
++                air.name(),
++                maximum_terms,
++            );
++        }
++        combined.retain(|_, coefficient| *coefficient != EF::zero());
++        let terms = combined
++            .into_iter()
++            .map(|(monomial, coefficient)| AirTerm {
++                coefficient: unsafe { std::mem::transmute_copy::<EF, MetalExt4>(&coefficient) },
++                variables: monomial.variables,
++                degree: monomial.degree.into(),
++            })
++            .collect::<Vec<_>>();
++        if terms.is_empty() {
++            return None;
++        }
++        if std::env::var("SP1_METAL_DEBUG").as_deref() == Ok("1") {
++            eprintln!(
++                "[sp1-metal] AIR chip={} transient_terms={} (memory-only)",
++                air.name(),
++                terms.len(),
++            );
++        }
++        Some(Self { chip_name: air.name().to_string(), terms })
++    }
++
++    pub(super) fn reduce<F, K, EF, const IS_FIRST_ROUND: bool>(
++        &self,
++        partial_lagrange: &Mle<EF>,
++        main_values: &PaddedMle<K>,
++        gkr_powers: &[EF],
++    ) -> Option<(EF, EF, EF)>
++    where
++        F: Field,
++        K: ExtensionField<F>,
++        EF: ExtensionField<F> + ExtensionField<K>,
++    {
++        let row_count = main_values.num_real_entries();
++        let minimum_rows = std::env::var("SP1_METAL_AIR_MIN_ROWS")
++            .ok()
++            .and_then(|value| value.parse().ok())
++            .unwrap_or(1 << 16);
++        if row_count < minimum_rows
++            || TypeId::of::<F>() != TypeId::of::<KoalaBear>()
++            || TypeId::of::<EF>() != TypeId::of::<KoalaBearExt4>()
++            || (TypeId::of::<K>() != TypeId::of::<KoalaBear>()
++                && TypeId::of::<K>() != TypeId::of::<KoalaBearExt4>())
++        {
++            return None;
++        }
++        assert_eq!(size_of::<EF>(), size_of::<MetalExt4>());
++        assert_eq!(align_of::<EF>(), align_of::<MetalExt4>());
++        let eq = unsafe {
++            cast_slice::<EF, MetalExt4>(partial_lagrange.guts().as_buffer().as_slice())
++        };
++        let gkr_powers = unsafe { cast_slice::<EF, MetalExt4>(gkr_powers) };
++        let main = main_values.inner().as_ref().unwrap().guts().as_buffer().as_slice();
++        let width = main_values.num_polynomials();
++        let is_base = TypeId::of::<K>() == TypeId::of::<KoalaBear>();
++        let debug_log = std::env::var("SP1_METAL_DEBUG").as_deref() == Ok("1");
++        let started = Instant::now();
++        let reduced = METAL_AIR_REDUCER
++            .with(|slot| {
++                let mut state = slot.borrow_mut();
++                let reducer = state.get_or_insert_with(|| {
++                    MetalAirReducer::new().map_err(|error| error.to_string())
++                });
++                let reducer = reducer.as_ref().map_err(Clone::clone)?;
++                if is_base {
++                    assert_eq!(size_of::<K>(), size_of::<u32>());
++                    assert_eq!(align_of::<K>(), align_of::<u32>());
++                    reducer.reduce_base(
++                        unsafe { cast_slice::<K, u32>(main) },
++                        eq,
++                        gkr_powers,
++                        width,
++                        row_count,
++                        &self.terms,
++                        IS_FIRST_ROUND,
++                    )
++                } else {
++                    assert_eq!(size_of::<K>(), size_of::<MetalExt4>());
++                    assert_eq!(align_of::<K>(), align_of::<MetalExt4>());
++                    reducer.reduce_extension(
++                        unsafe { cast_slice::<K, MetalExt4>(main) },
++                        eq,
++                        gkr_powers,
++                        width,
++                        row_count,
++                        &self.terms,
++                        IS_FIRST_ROUND,
++                    )
++                }
++                .map_err(|error| error.to_string())
++            })
++            .unwrap_or_else(|error| {
++                panic!(
++                    "SP1 Metal AIR chip={} failed; CPU fallback is forbidden: {error}",
++                    self.chip_name,
++                )
++            });
++        if debug_log {
++            eprintln!(
++                "[sp1-metal] AIR chip={} kind={} rows={} width={} terms={} time={:.3}s",
++                self.chip_name,
++                if is_base { "base" } else { "extension" },
++                row_count,
++                width,
++                self.terms.len(),
++                started.elapsed().as_secs_f64(),
++            );
++        }
++        Some(unsafe {
++            (
++                std::mem::transmute_copy::<MetalExt4, EF>(&reduced[0]),
++                std::mem::transmute_copy::<MetalExt4, EF>(&reduced[1]),
++                std::mem::transmute_copy::<MetalExt4, EF>(&reduced[2]),
++            )
++        })
++    }
++}
++
++unsafe fn cast_slice<T, U>(values: &[T]) -> &[U] {
++    assert_eq!(size_of::<T>(), size_of::<U>());
++    assert_eq!(align_of::<T>(), align_of::<U>());
++    std::slice::from_raw_parts(values.as_ptr().cast(), values.len())
++}
+diff --git a/src/prover/zerocheck/mod.rs b/src/prover/zerocheck/mod.rs
+--- a/src/prover/zerocheck/mod.rs
++++ b/src/prover/zerocheck/mod.rs
+@@ -1,6 +1,7 @@
+ //! Zerocheck Sumcheck polynomial.
+ 
+ mod fix_last_variable;
++mod metal;
+ mod sum_as_poly;
+ 
+ use std::fmt::Debug;
+diff --git a/src/prover/zerocheck/sum_as_poly.rs b/src/prover/zerocheck/sum_as_poly.rs
+--- a/src/prover/zerocheck/sum_as_poly.rs
++++ b/src/prover/zerocheck/sum_as_poly.rs
+@@ -20,6 +20,7 @@ use crate::{air::MachineAir, ConstraintSumcheckFolder};
+ use slop_alloc::HasBackend;
+ 
+ use super::ZeroCheckPoly;
++use super::metal::MetalAirProgram;
+ 
+ /// Zerocheck data for the CPU backend.
+ #[derive(Clone)]
+@@ -31,6 +32,8 @@ pub struct ZerocheckCpuProver<F, EF, A> {
+     /// The powers of alpha.
+     powers_of_alpha: Arc<Vec<EF>>,
+     gkr_powers: Arc<Vec<EF>>,
++    /// Transient, data-driven Metal program for AIRs without preprocessed columns.
++    metal_program: Option<Arc<MetalAirProgram>>,
+ }
+ 
+ impl<F, EF, A> ZerocheckCpuProver<F, EF, A> {
+@@ -40,8 +43,19 @@ impl<F, EF, A> ZerocheckCpuProver<F, EF, A> {
+         public_values: Arc<Vec<F>>,
+         powers_of_alpha: Arc<Vec<EF>>,
+         gkr_powers: Arc<Vec<EF>>,
+-    ) -> Self {
+-        Self { air, public_values, powers_of_alpha, gkr_powers }
++    ) -> Self
++    where
++        F: Field,
++        EF: ExtensionField<F>,
++        A: Air<slop_uni_stark::SymbolicAirBuilder<F>> + MachineAir<F>,
++    {
++        let metal_program = MetalAirProgram::compile(
++            air.as_ref(),
++            public_values.as_slice(),
++            powers_of_alpha.as_slice(),
++        )
++        .map(Arc::new);
++        Self { air, public_values, powers_of_alpha, gkr_powers, metal_program }
+     }
+ }
+ 
+@@ -61,6 +75,18 @@ where
+         EF: ExtensionField<K>,
+         A: for<'b> Air<ConstraintSumcheckFolder<'b, F, K, EF>> + MachineAir<F>,
+     {
++        if preprocessed_values.is_none() {
++            if let Some(values) = self.metal_program.as_ref().and_then(|program| {
++                program.reduce::<F, K, EF, IS_FIRST_ROUND>(
++                    partial_lagrange,
++                    main_values,
++                    self.gkr_powers.as_slice(),
++                )
++            }) {
++                return values;
++            }
++        }
++
+         let air = self.air.clone();
+         let public_values = self.public_values.clone();
+         let powers_of_alpha = self.powers_of_alpha.clone();
+@@ -330,6 +356,7 @@ impl<A> ZerocheckCpuProverData<A> {
+         EF: ExtensionField<F>,
+         A: for<'b> Air<ConstraintSumcheckFolder<'b, F, F, EF>>
+             + for<'b> Air<ConstraintSumcheckFolder<'b, F, EF, EF>>
++            + Air<slop_uni_stark::SymbolicAirBuilder<F>>
+             + MachineAir<F>,
+     {
+         ZerocheckCpuProver::new(air, public_values, powers_of_alpha, gkr_powers)

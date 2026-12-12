@@ -1,0 +1,23 @@
+[package]
+name = "metal-bn254-poseidon2"
+version = "0.1.0"
+edition = "2021"
+description = "Apple Metal BN254 Poseidon2 row hashing for the SP1 v6 outer prover"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+ff = "0.13"
+metal-dispatch-hooks = { path = "../../crates/metal-dispatch-hooks" }
+metal = "0.29"
+slop-bn254 = "=6.5.0"
+thiserror = "1"
+
+[dev-dependencies]
+rand = "0.8"
+slop-algebra = "=6.5.0"
+slop-koala-bear = "=6.5.0"
+slop-symmetric = "=6.5.0"
+
+[[example]]
+name = "benchmark"
+path = "examples/benchmark.rs"

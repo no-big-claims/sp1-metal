@@ -1,0 +1,18 @@
+[package]
+name = "metal-koalabear-logup"
+version = "0.1.0"
+edition = "2021"
+description = "Apple Metal reductions for SP1 KoalaBear logup/GKR sumcheck"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+metal-dispatch-hooks = { path = "../../crates/metal-dispatch-hooks" }
+metal = "0.29"
+thiserror = "1"
+
+[dev-dependencies]
+rand = "0.8"
+slop-algebra = "=6.5.0"
+slop-koala-bear = "=6.5.0"
+
+[build-dependencies]

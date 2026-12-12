@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+# Go 1.25 trims the package directory but leaves cross-package assembly includes absolute.
+set -euo pipefail
+tool=$1
+shift
+args=("$@")
+if [[ ${tool##*/} == asm && ${TOOLEXEC_IMPORTPATH:-} == github.com/consensys/gnark-crypto/* ]]; then
+  for ((i = 0; i + 1 < ${#args[@]}; i++)); do
+    if [[ ${args[i]} == -trimpath ]]; then
+      args[i+1]+=";${SP1_GNARK_CRYPTO_LOGICAL}=>github.com/consensys/gnark-crypto;${SP1_GNARK_CRYPTO_SRC}=>github.com/consensys/gnark-crypto"
+      break
+    fi
+  done
+fi
+exec "$tool" "${args[@]}"

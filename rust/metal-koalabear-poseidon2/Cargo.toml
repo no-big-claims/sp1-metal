@@ -1,0 +1,20 @@
+[package]
+name = "metal-koalabear-poseidon2"
+version = "0.1.0"
+edition = "2021"
+description = "Apple Metal KoalaBear Poseidon2 Merkle hashing for SP1 v6"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+metal-dispatch-hooks = { path = "../../crates/metal-dispatch-hooks" }
+metal = "0.29"
+slop-koala-bear = "=6.5.0"
+thiserror = "1"
+
+[dev-dependencies]
+rand = "0.8"
+slop-algebra = "=6.5.0"
+slop-challenger = "=6.5.0"
+slop-symmetric = "=6.5.0"
+
+[build-dependencies]

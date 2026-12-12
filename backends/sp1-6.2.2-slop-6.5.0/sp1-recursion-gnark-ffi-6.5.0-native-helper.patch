@@ -1,0 +1,684 @@
+diff --git a/Cargo.toml b/Cargo.toml
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -52,6 +52,9 @@ version = "1.0.3"
+ [dependencies.hex]
+ version = "0.4.3"
+ 
++[dependencies.metal-dispatch-hooks]
++path = "__SP1_METAL_DISPATCH_HOOKS_CRATE__"
++
+ [dependencies.num-bigint]
+ version = "0.4.6"
+ default-features = false
+diff --git a/src/ffi/docker.rs b/src/ffi/docker.rs
+--- a/src/ffi/docker.rs
++++ b/src/ffi/docker.rs
+@@ -1,8 +1,15 @@
+ use crate::{Groth16Bn254Proof, PlonkBn254Proof, ProofBn254, SP1_CIRCUIT_VERSION};
+ use anyhow::{anyhow, Result};
+-use std::{io::Write, process::Command};
++use sha2::{Digest, Sha256};
++use std::{
++    env, fs,
++    io::{Read, Write},
++    path::{Path, PathBuf},
++    process::{Command, Stdio},
++};
+ 
+ /// Represents the proof system being used
++#[derive(Clone, Copy, PartialEq, Eq)]
+ enum ProofSystem {
+     Plonk,
+     Groth16,
+@@ -17,74 +24,190 @@ impl ProofSystem {
+     }
+ }
+ 
+-/// Checks that docker is installed and running.
+-fn check_docker() -> bool {
+-    let output = Command::new("docker").arg("info").output();
+-    output.is_ok() && output.unwrap().status.success()
++fn non_empty_env(name: &str) -> Option<String> {
++    env::var(name).ok().map(|v| v.trim().to_string()).filter(|v| !v.is_empty())
+ }
+ 
+-/// Panics if docker is not installed and running.
+-fn assert_docker() {
+-    if !check_docker() {
+-        panic!("Failed to run `docker info`. Please ensure that docker is installed and running.");
++fn normalize_sha256(value: &str) -> Result<String> {
++    let mut text = value.trim().to_ascii_lowercase();
++    if let Some(rest) = text.strip_prefix("sha256:") {
++        text = rest.to_string();
+     }
++    if text.len() != 64 || !text.bytes().all(|b| b.is_ascii_hexdigit()) {
++        return Err(anyhow!("invalid native Gnark helper sha256 pin: {value}"));
++    }
++    Ok(text)
+ }
+ 
+-#[allow(clippy::uninlined_format_args)]
+-fn get_docker_image() -> String {
+-    std::env::var("SP1_GNARK_IMAGE")
+-        .unwrap_or_else(|_| format!("ghcr.io/succinctlabs/sp1-gnark:{SP1_CIRCUIT_VERSION}"))
++fn file_sha256(path: &Path) -> Result<String> {
++    let mut file = fs::File::open(path)?;
++    let mut hasher = Sha256::new();
++    let mut buf = [0u8; 64 * 1024];
++    loop {
++        let n = file.read(&mut buf)?;
++        if n == 0 {
++            break;
++        }
++        hasher.update(&buf[..n]);
++    }
++    Ok(hex::encode(hasher.finalize()))
++}
++
++fn verify_helper_binary(path: &Path, expected_sha256: &str) -> Result<(PathBuf, String)> {
++    let expected = normalize_sha256(expected_sha256)?;
++    let canonical = fs::canonicalize(path)
++        .map_err(|err| anyhow!("native Gnark helper not found at {}: {err}", path.display()))?;
++    let metadata = fs::metadata(&canonical)?;
++    if !metadata.is_file() {
++        return Err(anyhow!("native Gnark helper is not a regular file: {}", canonical.display()));
++    }
++    #[cfg(unix)]
++    {
++        use std::os::unix::fs::PermissionsExt;
++        if metadata.permissions().mode() & 0o111 == 0 {
++            return Err(anyhow!("native Gnark helper is not executable: {}", canonical.display()));
++        }
++    }
++    let actual = file_sha256(&canonical)?;
++    if actual != expected {
++        return Err(anyhow!(
++            "native Gnark helper sha256 mismatch for {}: expected {expected}, got {actual}",
++            canonical.display()
++        ));
++    }
++    Ok((canonical, actual))
++}
++
++fn resolve_native_helper() -> Result<(PathBuf, String)> {
++    let explicit_helper = non_empty_env("SP1_NATIVE_GNARK_HELPER");
++    let explicit_sha = non_empty_env("SP1_NATIVE_GNARK_SHA256");
++    if explicit_helper.is_some() || explicit_sha.is_some() {
++        let helper = explicit_helper.ok_or_else(|| {
++            anyhow!("SP1_NATIVE_GNARK_HELPER must be set when SP1_NATIVE_GNARK_SHA256 is set")
++        })?;
++        let sha = explicit_sha.ok_or_else(|| {
++            anyhow!("missing native Gnark helper sha256 pin: SP1_NATIVE_GNARK_SHA256 is required")
++        })?;
++        return verify_helper_binary(Path::new(&helper), &sha);
++    }
++
++    let cli = non_empty_env("SP1_METAL_CLI").unwrap_or_else(|| "sp1-metal".to_string());
++    // Resolve and verify the helper binary only; `gnark-cli-macos` verifies the
++    // SHA-256 digests of the exact open circuit files before deserializing them.
++    let output = Command::new(&cli)
++        .args(["gnark-cli", "resolve", "--json", "--require-checksum"])
++        .output()
++        .map_err(|err| anyhow!("failed to run `{cli} gnark-cli resolve`: {err}"))?;
++    if !output.status.success() {
++        let stderr = String::from_utf8_lossy(&output.stderr);
++        let stdout = String::from_utf8_lossy(&output.stdout);
++        return Err(anyhow!(
++            "sp1-metal did not resolve a verified native Gnark helper (status {:?}): {stderr}{stdout}",
++            output.status.code()
++        ));
++    }
++    let payload: serde_json::Value = serde_json::from_slice(&output.stdout)
++        .map_err(|err| anyhow!("sp1-metal resolver returned invalid JSON: {err}"))?;
++    if payload.get("checksum_verified").and_then(|v| v.as_bool()) != Some(true) {
++        return Err(anyhow!("sp1-metal resolver did not verify helper checksum"));
++    }
++    if let Some(circuits) = payload.get("circuit_artifacts") {
++        if circuits.get("ready").and_then(|v| v.as_bool()) != Some(true) {
++            return Err(anyhow!("SP1 Groth16 circuit artifacts are not ready"));
++        }
++        let expected_circuit_version = SP1_CIRCUIT_VERSION.trim();
++        if circuits.get("version").and_then(|v| v.as_str()) != Some(expected_circuit_version) {
++            return Err(anyhow!(
++                "SP1 Groth16 circuit artifact version mismatch: expected {expected_circuit_version}"
++            ));
++        }
++    }
++    let helper = payload
++        .get("path")
++        .and_then(|v| v.as_str())
++        .map(str::trim)
++        .filter(|v| !v.is_empty())
++        .ok_or_else(|| anyhow!("sp1-metal resolver returned missing helper path"))?;
++    let sha = payload
++        .get("sha256")
++        .and_then(|v| v.as_str())
++        .ok_or_else(|| anyhow!("sp1-metal resolver returned missing helper sha256"))?;
++    verify_helper_binary(Path::new(helper), sha)
+ }
+ 
+ #[allow(clippy::uninlined_format_args)]
+-/// Calls `docker run` with the given arguments and bind mounts.
+-///
+-/// Note: files created here by `call_docker` are read-only for after the process exits.
+-/// To fix this, manually set the docker user to the current user by supplying a `-u` flag.
+-fn call_docker(args: &[&str], mounts: &[(&str, &str)]) -> Result<()> {
+-    tracing::info!("Running {} in docker", args[0]);
+-    let mut cmd = Command::new("docker");
+-    cmd.args(["run", "--rm"]);
+-    for (src, dest) in mounts {
+-        cmd.arg("-v").arg(format!("{src}:{dest}"));
+-    }
+-    cmd.arg(get_docker_image());
++/// Invokes the checksum-verified native Gnark helper directly without Docker.
++fn call_native_helper(args: &[&str], observe_launch: bool) -> Result<()> {
++    call_native_helper_with_diag_sink(args, observe_launch, &mut std::io::stderr())
++}
++
++fn call_native_helper_with_diag_sink(
++    args: &[&str],
++    observe_launch: bool,
++    diag_sink: &mut impl Write,
++) -> Result<()> {
++    let (helper, helper_sha256) = resolve_native_helper()?;
++    tracing::info!("Running {} in native Gnark helper {}", args[0], helper.display());
++    let mut cmd = Command::new(&helper);
+     cmd.args(args);
+-    cmd.stdout(std::process::Stdio::piped());
+-    cmd.stderr(std::process::Stdio::piped());
+-    let result = cmd.output()?;
++    if observe_launch {
++        metal_dispatch_hooks::prepare_helper_command(&mut cmd, args[0]).map_err(|err| {
++            anyhow!("native Gnark helper launch observer rejected command: {err}")
++        })?;
++    }
++    cmd.stdout(Stdio::piped());
++    cmd.stderr(Stdio::piped());
++    let mut child = cmd.spawn().map_err(|err| {
++        anyhow!("failed to spawn native Gnark helper {}: {err}", helper.display())
++    })?;
++    if observe_launch {
++        if let Err(err) = metal_dispatch_hooks::notify_helper_launched(
++            args[0],
++            &helper,
++            &helper_sha256,
++            child.id(),
++        ) {
++            let _ = child.kill();
++            let _ = child.wait();
++            return Err(anyhow!("native Gnark helper launch observer rejected launch: {err}"));
++        }
++    }
++    let result = child.wait_with_output()?;
+     if !result.status.success() {
+         let stderr = String::from_utf8_lossy(&result.stderr);
+         let stdout = String::from_utf8_lossy(&result.stdout);
+-        tracing::error!("Failed to run `docker run`: {:?}", cmd);
++        tracing::error!("Failed to run native Gnark helper: {:?}", cmd);
+         tracing::error!("status: {:?}", result.status);
+         tracing::error!("stderr: {:?}", stderr);
+ 
+         return Err(anyhow!(
+-            "Docker command failed \n --- stdout: --- \n{stdout}\n --- stderr: --- \n{stderr}\n"
++            "Native Gnark helper failed \n --- stdout: --- \n{stdout}\n --- stderr: --- \n{stderr}\n"
+         ));
+     }
++
++    // Route successful helper diagnostics to stderr (never host stdout) so callers
++    // emitting structured output on stdout are not polluted by helper logs.
++    diag_sink.write_all(&result.stdout)?;
++    diag_sink.write_all(&result.stderr)?;
+     Ok(())
+ }
+ 
+ fn prove(system: ProofSystem, data_dir: &str, witness_path: &str) -> Result<Vec<u8>> {
+     let output_file = tempfile::NamedTempFile::new()?;
+-    let mounts = [
+-        (data_dir, "/circuit"),
+-        (witness_path, "/witness"),
+-        (output_file.path().to_str().unwrap(), "/output"),
+-    ];
+-    assert_docker();
+-    call_docker(
+-        &["prove", "--system", system.as_str(), "/circuit", "/witness", "/output"],
+-        &mounts,
++    let output_path = output_file
++        .path()
++        .to_str()
++        .ok_or_else(|| anyhow!("non-UTF-8 temporary proof output path"))?;
++    call_native_helper(
++        &["prove", "--system", system.as_str(), data_dir, witness_path, output_path],
++        system == ProofSystem::Groth16,
+     )?;
+     Ok(std::fs::read(output_file.path())?)
+ }
+ 
+ pub fn prove_plonk_bn254(data_dir: &str, witness_path: &str) -> PlonkBn254Proof {
+-    let result =
+-        prove(ProofSystem::Plonk, data_dir, witness_path).expect("failed to prove with docker");
++    let result = prove(ProofSystem::Plonk, data_dir, witness_path)
++        .expect("failed to prove with native Gnark helper");
+     let deserialized: ProofBn254 =
+         bincode::deserialize(&result).expect("failed to deserialize result");
+     match deserialized {
+@@ -94,8 +217,8 @@ pub fn prove_plonk_bn254(data_dir: &str, witness_path: &str) -> PlonkBn254Proof
+ }
+ 
+ pub fn prove_groth16_bn254(data_dir: &str, witness_path: &str) -> Groth16Bn254Proof {
+-    let result =
+-        prove(ProofSystem::Groth16, data_dir, witness_path).expect("failed to prove with docker");
++    let result = prove(ProofSystem::Groth16, data_dir, witness_path)
++        .expect("failed to prove with native Gnark helper");
+     let deserialized: ProofBn254 =
+         bincode::deserialize(&result).expect("failed to deserialize result");
+     match deserialized {
+@@ -105,18 +228,15 @@ pub fn prove_groth16_bn254(data_dir: &str, witness_path: &str) -> Groth16Bn254Pr
+ }
+ 
+ fn build(system: ProofSystem, data_dir: &str) -> Result<()> {
+-    let circuit_dir = if data_dir.ends_with("dev") { "/circuit_dev" } else { "/circuit" };
+-    let mounts = [(data_dir, circuit_dir)];
+-    assert_docker();
+-    call_docker(&["build", "--system", system.as_str(), circuit_dir], &mounts)
++    call_native_helper(&["build", "--system", system.as_str(), data_dir], false)
+ }
+ 
+ pub fn build_plonk_bn254(data_dir: &str) {
+-    build(ProofSystem::Plonk, data_dir).expect("failed to build with docker");
++    build(ProofSystem::Plonk, data_dir).expect("failed to build with native Gnark helper");
+ }
+ 
+ pub fn build_groth16_bn254(data_dir: &str) {
+-    build(ProofSystem::Groth16, data_dir).expect("failed to build with docker");
++    build(ProofSystem::Groth16, data_dir).expect("failed to build with native Gnark helper");
+ }
+ 
+ #[allow(clippy::too_many_arguments)]
+@@ -133,21 +253,23 @@ fn verify(
+     let mut proof_file = tempfile::NamedTempFile::new()?;
+     proof_file.write_all(proof.as_bytes())?;
+     let output_file = tempfile::NamedTempFile::new()?;
+-    let mounts = [
+-        (data_dir, "/circuit"),
+-        (proof_file.path().to_str().unwrap(), "/proof"),
+-        (output_file.path().to_str().unwrap(), "/output"),
+-    ];
+-    assert_docker();
+-    call_docker(
++    let proof_path = proof_file
++        .path()
++        .to_str()
++        .ok_or_else(|| anyhow!("non-UTF-8 temporary proof path"))?;
++    let output_path = output_file
++        .path()
++        .to_str()
++        .ok_or_else(|| anyhow!("non-UTF-8 temporary verify output path"))?;
++    call_native_helper(
+         &[
+             "verify",
+             "--system",
+             system.as_str(),
+             "--data-dir",
+-            "/circuit",
++            data_dir,
+             "--proof-path",
+-            "/proof",
++            proof_path,
+             "--vkey-hash",
+             vkey_hash,
+             "--committed-values-digest",
+@@ -159,9 +281,9 @@ fn verify(
+             "--vk-root",
+             vk_root,
+             "--output-path",
+-            "/output",
++            output_path,
+         ],
+-        &mounts,
++        false,
+     )?;
+     let result = std::fs::read_to_string(output_file.path())?;
+     if result == "OK" {
+@@ -213,20 +335,335 @@ pub fn verify_groth16_bn254(
+     )
+ }
+ 
+-fn test(system: ProofSystem, witness_json: &str, constraints_json: &str) -> Result<()> {
+-    let mounts = [(witness_json, "/witness"), (constraints_json, "/constraints")];
+-    assert_docker();
+-    call_docker(&["test", "--system", system.as_str(), "/witness", "/constraints"], &mounts)
++fn test(system: ProofSystem, _witness_json: &str, _constraints_json: &str) -> Result<()> {
++    Err(anyhow!(
++        "native Gnark helper does not implement the `test` subcommand for {}",
++        system.as_str()
++    ))
+ }
+ 
+ pub fn test_plonk_bn254(witness_json: &str, constraints_json: &str) {
+-    test(ProofSystem::Plonk, witness_json, constraints_json).expect("failed to test with docker");
++    test(ProofSystem::Plonk, witness_json, constraints_json)
++        .expect("failed to test with native Gnark helper");
+ }
+ 
+ pub fn test_groth16_bn254(witness_json: &str, constraints_json: &str) {
+-    test(ProofSystem::Groth16, witness_json, constraints_json).expect("failed to test with docker");
++    test(ProofSystem::Groth16, witness_json, constraints_json)
++        .expect("failed to test with native Gnark helper");
+ }
+ 
+ pub fn test_koalabear_poseidon2() {
+     unimplemented!()
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use std::sync::Mutex;
++
++    static ENV_LOCK: Mutex<()> = Mutex::new(());
++
++    struct EnvGuard {
++        saved: Vec<(&'static str, Option<String>)>,
++    }
++
++    impl EnvGuard {
++        fn clear(keys: &[&'static str]) -> Self {
++            let mut saved = Vec::with_capacity(keys.len());
++            for &key in keys {
++                saved.push((key, env::var(key).ok()));
++                env::remove_var(key);
++            }
++            Self { saved }
++        }
++    }
++
++    impl Drop for EnvGuard {
++        fn drop(&mut self) {
++            for (key, val) in self.saved.drain(..) {
++                match val {
++                    Some(v) => env::set_var(key, v),
++                    None => env::remove_var(key),
++                }
++            }
++        }
++    }
++
++    const ALL_ENV_KEYS: &[&str] = &[
++        "SP1_NATIVE_GNARK_HELPER",
++        "SP1_NATIVE_GNARK_SHA256",
++        "SP1_METAL_CLI",
++        "OBSERVER_STRIPPED_VAR",
++        "LC_ALL",
++        "HELPER_ARGS_FILE",
++        "HELPER_PID_FILE",
++    ];
++
++    fn write_exec(path: &Path, body: &str) {
++        fs::write(path, body).unwrap();
++        #[cfg(unix)]
++        {
++            use std::os::unix::fs::PermissionsExt;
++            let mut perms = fs::metadata(path).unwrap().permissions();
++            perms.set_mode(0o755);
++            fs::set_permissions(path, perms).unwrap();
++        }
++    }
++
++    #[test]
++    fn direct_pinned_helper_invokes_launch_observer_and_honors_rejection() {
++        use metal_dispatch_hooks::{HelperLaunchObserver, NativeHelperLaunch};
++        use std::sync::{
++            atomic::{AtomicBool, Ordering},
++            Arc,
++        };
++
++        struct TestObserver {
++            reject_next: Arc<AtomicBool>,
++            events: Arc<Mutex<Vec<(String, PathBuf, String, u32)>>>,
++        }
++        impl HelperLaunchObserver for TestObserver {
++            fn prepare_command(&self, command: &mut Command, _subcommand: &str) -> Result<(), String> {
++                if self.reject_next.load(Ordering::SeqCst) {
++                    return Err("duplicate launch rejected".to_string());
++                }
++                command.env_remove("OBSERVER_STRIPPED_VAR");
++                Ok(())
++            }
++            fn on_launched(&self, event: NativeHelperLaunch<'_>) -> Result<(), String> {
++                self.events.lock().unwrap().push((
++                    event.command.to_string(),
++                    event.path.to_path_buf(),
++                    event.sha256.to_string(),
++                    event.pid,
++                ));
++                Ok(())
++            }
++        }
++        struct ResetObserver;
++        impl Drop for ResetObserver {
++            fn drop(&mut self) {
++                metal_dispatch_hooks::set_helper_launch_observer(None);
++            }
++        }
++
++        let _lock = ENV_LOCK.lock().unwrap();
++        let _guard = EnvGuard::clear(ALL_ENV_KEYS);
++        let _reset = ResetObserver;
++        let dir = tempfile::tempdir().unwrap();
++        let helper = dir.path().join("gnark-cli-macos");
++        let args_file = dir.path().join("args.txt");
++        let pid_file = dir.path().join("pid.txt");
++        write_exec(
++            &helper,
++            "#!/bin/sh\n\
++             printf '%s\\n' \"$@\" > \"$HELPER_ARGS_FILE\"\n\
++             printf '%s %s %s\\n' \"$$\" \"${LC_ALL:-}\" \"${OBSERVER_STRIPPED_VAR:-unset}\" > \"$HELPER_PID_FILE\"\n\
++             printf 'ok' > \"$6\"\n",
++        );
++        let expected_sha = file_sha256(&helper).unwrap();
++        let reject_next = Arc::new(AtomicBool::new(false));
++        let events = Arc::new(Mutex::new(Vec::new()));
++        metal_dispatch_hooks::set_helper_launch_observer(Some(Arc::new(TestObserver {
++            reject_next: Arc::clone(&reject_next),
++            events: Arc::clone(&events),
++        })));
++        env::set_var("SP1_NATIVE_GNARK_HELPER", &helper);
++        env::set_var("SP1_NATIVE_GNARK_SHA256", &expected_sha);
++        env::set_var("OBSERVER_STRIPPED_VAR", "secret");
++        env::set_var("LC_ALL", "C.UTF-8");
++        env::set_var("HELPER_ARGS_FILE", &args_file);
++        env::set_var("HELPER_PID_FILE", &pid_file);
++
++        let data_dir = dir.path().join("circuit");
++        let witness = dir.path().join("witness.json");
++        fs::create_dir(&data_dir).unwrap();
++        fs::write(&witness, "{}").unwrap();
++        let bytes = prove(
++            ProofSystem::Groth16,
++            data_dir.to_str().unwrap(),
++            witness.to_str().unwrap(),
++        )
++        .unwrap();
++        assert_eq!(bytes, b"ok");
++
++        let pid_line = fs::read_to_string(&pid_file).unwrap();
++        let parts: Vec<&str> = pid_line.split_whitespace().collect();
++        assert_eq!(parts.len(), 3);
++        let child_pid: u32 = parts[0].parse().unwrap();
++        assert!(child_pid > 0 && child_pid != std::process::id());
++        assert_eq!(parts[1], "C.UTF-8");
++        assert_eq!(parts[2], "unset");
++
++        let recorded_events = events.lock().unwrap();
++        assert_eq!(recorded_events.len(), 1);
++        assert_eq!(recorded_events[0].0, "prove");
++        assert_eq!(recorded_events[0].1, fs::canonicalize(&helper).unwrap());
++        assert_eq!(recorded_events[0].2, expected_sha);
++        assert_eq!(recorded_events[0].3, child_pid);
++
++        let recorded_args: Vec<String> =
++            fs::read_to_string(&args_file).unwrap().lines().map(String::from).collect();
++        assert_eq!(recorded_args.len(), 6);
++        assert_eq!(&recorded_args[0..5], &[
++            "prove",
++            "--system",
++            "groth16",
++            data_dir.to_str().unwrap(),
++            witness.to_str().unwrap(),
++        ]);
++
++        // Observer rejection fails before spawning the helper.
++        fs::remove_file(&args_file).unwrap();
++        reject_next.store(true, Ordering::SeqCst);
++        let err = prove(
++            ProofSystem::Groth16,
++            data_dir.to_str().unwrap(),
++            witness.to_str().unwrap(),
++        )
++        .unwrap_err();
++        assert!(err.to_string().contains("duplicate launch rejected"), "{err}");
++        assert!(!args_file.exists());
++    }
++
++    #[test]
++    fn direct_pin_requires_matching_sha256() {
++        let _lock = ENV_LOCK.lock().unwrap();
++        let _guard = EnvGuard::clear(ALL_ENV_KEYS);
++        let dir = tempfile::tempdir().unwrap();
++        let helper = dir.path().join("gnark-cli-macos");
++        write_exec(&helper, "#!/bin/sh\nexit 0\n");
++
++        env::set_var("SP1_NATIVE_GNARK_HELPER", &helper);
++        let err = resolve_native_helper().unwrap_err();
++        assert!(err.to_string().contains("sha256 pin"), "{err}");
++
++        env::set_var("SP1_NATIVE_GNARK_SHA256", "00".repeat(32));
++        let err = resolve_native_helper().unwrap_err();
++        assert!(err.to_string().contains("sha256 mismatch"), "{err}");
++    }
++
++    #[test]
++    fn cli_resolution_verifies_json_circuit_version_and_rehashes_helper() {
++        let _lock = ENV_LOCK.lock().unwrap();
++        let _guard = EnvGuard::clear(ALL_ENV_KEYS);
++        let dir = tempfile::tempdir().unwrap();
++        let helper = dir.path().join("gnark-cli-macos");
++        let args_file = dir.path().join("cli-args.txt");
++        write_exec(&helper, "#!/bin/sh\nexit 0\n");
++        let sha = file_sha256(&helper).unwrap();
++        let cli = dir.path().join("sp1-metal");
++        write_exec(
++            &cli,
++            &format!(
++                "#!/bin/sh\n\
++                 printf '%s\\n' \"$@\" > \"$HELPER_ARGS_FILE\"\n\
++                 printf '{{\"path\":\"%s\",\"sha256\":\"%s\",\"checksum_verified\":true}}\\n' '{}' '{}'\n",
++                helper.display(),
++                sha,
++            ),
++        );
++        env::set_var("SP1_METAL_CLI", &cli);
++        env::set_var("HELPER_ARGS_FILE", &args_file);
++        let (resolved, resolved_sha) = resolve_native_helper().unwrap();
++        assert_eq!(resolved, fs::canonicalize(&helper).unwrap());
++        assert_eq!(resolved_sha, sha);
++        let cli_args: Vec<String> =
++            fs::read_to_string(&args_file).unwrap().lines().map(String::from).collect();
++        assert_eq!(cli_args, ["gnark-cli", "resolve", "--json", "--require-checksum"]);
++
++        // Wrong circuit artifact version is rejected when reported.
++        write_exec(
++            &cli,
++            &format!(
++                "#!/bin/sh\n\
++                 printf '{{\"path\":\"%s\",\"sha256\":\"%s\",\"checksum_verified\":true,\"circuit_artifacts\":{{\"ready\":true,\"version\":\"v0.0.0\"}}}}\\n' '{}' '{}'\n",
++                helper.display(),
++                sha
++            ),
++        );
++        let err = resolve_native_helper().unwrap_err();
++        assert!(err.to_string().contains("version mismatch"), "{err}");
++
++        // Restore valid payload, then tamper helper on disk: Rust re-hash catches it.
++        write_exec(
++            &cli,
++            &format!(
++                "#!/bin/sh\n\
++                 printf '{{\"path\":\"%s\",\"sha256\":\"%s\",\"checksum_verified\":true}}\\n' '{}' '{}'\n",
++                helper.display(),
++                sha,
++            ),
++        );
++        write_exec(&helper, "#!/bin/sh\nexit 99\n");
++        let err = resolve_native_helper().unwrap_err();
++        assert!(err.to_string().contains("sha256 mismatch"), "{err}");
++    }
++
++    #[test]
++    fn verify_wires_direct_arguments_without_docker() {
++        let _lock = ENV_LOCK.lock().unwrap();
++        let _guard = EnvGuard::clear(ALL_ENV_KEYS);
++        let dir = tempfile::tempdir().unwrap();
++        let helper = dir.path().join("gnark-cli-macos");
++        let args_file = dir.path().join("verify-args.txt");
++        write_exec(
++            &helper,
++            "#!/bin/sh\n\
++             printf '%s\\n' \"$@\" > \"$HELPER_ARGS_FILE\"\n\
++             prev=''\n\
++             for arg in \"$@\"; do\n\
++               if [ \"$prev\" = '--output-path' ]; then printf 'OK' > \"$arg\"; fi\n\
++               prev=\"$arg\"\n\
++             done\n",
++        );
++        let sha = file_sha256(&helper).unwrap();
++        env::set_var("SP1_NATIVE_GNARK_HELPER", &helper);
++        env::set_var("SP1_NATIVE_GNARK_SHA256", &sha);
++        env::set_var("HELPER_ARGS_FILE", &args_file);
++
++        verify_groth16_bn254("/tmp/circuit", "proof-hex", "11", "22", "0", "33", "44").unwrap();
++        let args: Vec<String> =
++            fs::read_to_string(&args_file).unwrap().lines().map(String::from).collect();
++        assert_eq!(args[0..5], ["verify", "--system", "groth16", "--data-dir", "/tmp/circuit"]);
++        assert_eq!(args[5], "--proof-path");
++        assert_eq!(args[7..17], [
++            "--vkey-hash", "11",
++            "--committed-values-digest", "22",
++            "--exit-code", "0",
++            "--proof-nonce", "44",
++            "--vk-root", "33",
++        ]);
++        assert_eq!(args[17], "--output-path");
++    }
++
++    #[test]
++    fn successful_helper_diagnostics_route_stdout_and_stderr_to_diag_sink() {
++        let _lock = ENV_LOCK.lock().unwrap();
++        let _guard = EnvGuard::clear(ALL_ENV_KEYS);
++        let dir = tempfile::tempdir().unwrap();
++        let helper = dir.path().join("gnark-cli-macos");
++        write_exec(
++            &helper,
++            "#!/bin/sh\n\
++             printf 'Reading R1CS took 1.0s\\n'\n\
++             printf '[gnark-metal] n=4096 chunks=1 total=1.00ms\\n' >&2\n",
++        );
++        let sha = file_sha256(&helper).unwrap();
++        env::set_var("SP1_NATIVE_GNARK_HELPER", &helper);
++        env::set_var("SP1_NATIVE_GNARK_SHA256", &sha);
++
++        let mut diag_sink = Vec::new();
++        call_native_helper_with_diag_sink(&["prove"], false, &mut diag_sink).unwrap();
++        let diag = String::from_utf8(diag_sink).unwrap();
++        assert!(diag.contains("Reading R1CS took 1.0s"), "{diag}");
++        assert!(diag.contains("[gnark-metal] n=4096"), "{diag}");
++    }
++
++    #[test]
++    fn unsupported_test_subcommand_fails_explicitly() {
++        let err = test(ProofSystem::Groth16, "/tmp/witness.json", "/tmp/constraints.json")
++            .unwrap_err();
++        assert!(err.to_string().contains("does not implement the `test` subcommand"), "{err}");
++    }
++}

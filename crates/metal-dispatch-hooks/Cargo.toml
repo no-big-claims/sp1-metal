@@ -1,0 +1,8 @@
+[package]
+name = "metal-dispatch-hooks"
+version = "0.1.0"
+edition = "2021"
+description = "Process-wide observation hooks for Apple Silicon Metal dispatches and native helper launches"
+license = "MIT OR Apache-2.0"
+
+[dependencies]

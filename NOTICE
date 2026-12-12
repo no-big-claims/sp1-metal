@@ -1,0 +1,19 @@
+SP1 Metal third-party notices
+
+SP1 and its recursion wrapper — Copyright (c) 2023 Succinct Labs.
+MIT OR Apache-2.0. https://github.com/succinctlabs/sp1
+
+Plonky3 — Copyright (c) 2022 The Plonky3 Authors. MIT OR Apache-2.0. https://github.com/Plonky3/Plonky3
+
+gnark and gnark-crypto — Consensys Software Inc. and the respective contributors.
+Apache-2.0. The native wrapper uses gnark through the p4u/gnark fork
+and consumes the pinned Gnark Metal implementation for gnark-crypto.
+https://github.com/no-big-claims/gnark-metal
+https://github.com/Consensys/gnark
+https://github.com/p4u/gnark
+https://github.com/Consensys/gnark-crypto
+
+The BN254 Poseidon2 constants reference HorizenLabs/poseidon2.
+MIT OR Apache-2.0. https://github.com/HorizenLabs/poseidon2
+
+The license texts accompany this distribution.

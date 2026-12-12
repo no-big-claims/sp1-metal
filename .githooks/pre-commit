@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+# Git invokes this without arguments. CI checks the whole tree and history.
+set -euo pipefail
+export PATH="$PATH:/opt/homebrew/bin:/usr/local/bin:$HOME/.cargo/bin"
+
+if [[ ${1:-} == --ci ]]; then
+  empty_tree=$(git hash-object -t tree /dev/null)
+  git diff --cached --check "$empty_tree"
+  gitleaks git --redact --no-banner .
+else
+  git diff --cached --check
+  gitleaks git --pre-commit --staged --redact --no-banner .
+fi
+
+# Check only the index, including partial commits, without touching local edits.
+snapshot=$(mktemp -d)
+trap 'rm -rf "$snapshot"' EXIT
+git checkout-index --all --prefix="$snapshot/"
+cd "$snapshot"
+ruff check --no-cache .
+ruff format --check --no-cache .
+find . -type f \( -name '*.sh' -o -path './.githooks/pre-commit' -o -path './packaging/sp1-metal-go-tool' -o -path './packaging/sp1-metal-rustc-wrapper' \) -exec shellcheck {} +
+unformatted=$(gofmt -l .)
+if [[ -n "$unformatted" ]]; then
+  printf 'Run gofmt -w on these files:\n%s\n' "$unformatted" >&2
+  exit 1
+fi
+cargo fmt --all -- --check

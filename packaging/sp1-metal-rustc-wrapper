@@ -1,0 +1,53 @@
+#!/usr/bin/env bash
+# Remap personal home, Cargo, Rustup, and repo paths out of compiled Rust binaries.
+set -euo pipefail
+
+rustc=$1
+shift
+
+compile=0
+for arg in "$@"; do
+  if [[ $arg == --crate-name ]]; then
+    compile=1
+    break
+  fi
+done
+
+if [[ $compile -eq 0 ]]; then
+  exec "$rustc" "$@"
+fi
+
+remap=()
+add_remap() {
+  local raw=$1
+  local target=$2
+  [[ -n $raw ]] || return 0
+  remap+=(--remap-path-prefix "${raw}=${target}")
+  if [[ -d $raw ]]; then
+    local phys
+    phys=$(cd "$raw" && pwd -P)
+    if [[ $phys != "$raw" ]]; then
+      remap+=(--remap-path-prefix "${phys}=${target}")
+    fi
+  fi
+}
+
+# Later --remap-path-prefix entries take precedence in rustc.
+if [[ -n ${HOME:-} ]]; then
+  add_remap "$HOME" "/build"
+fi
+cargo_home=${CARGO_HOME:-${HOME:+${HOME}/.cargo}}
+if [[ -n $cargo_home ]]; then
+  add_remap "$cargo_home" "/cargo"
+fi
+rustup_home=${RUSTUP_HOME:-${HOME:+${HOME}/.rustup}}
+if [[ -n $rustup_home ]]; then
+  add_remap "$rustup_home" "/rustup"
+fi
+repo_root=$(cd "$(dirname "$0")/.." && pwd -P)
+add_remap "$repo_root" "/src"
+if [[ -n ${SP1_METAL_REMAP_ROOT:-} ]]; then
+  add_remap "$SP1_METAL_REMAP_ROOT" "/work"
+fi
+
+exec "$rustc" "$@" "${remap[@]}"

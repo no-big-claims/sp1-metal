@@ -1,0 +1,40 @@
+{
+  "schema": "sp1-metal.overlay-spec.v1",
+  "id": "sp1-6.2.2-slop-6.5.0",
+  "sp1_version": "6.2.2",
+  "slop_version": "6.5.0",
+  "target": "aarch64-apple-darwin",
+  "kernel_bindings": {
+    "__SP1_METAL_BN254_POSEIDON2_CRATE__": "rust/metal-bn254-poseidon2",
+    "__SP1_METAL_KOALABEAR_POSEIDON2_CRATE__": "rust/metal-koalabear-poseidon2",
+    "__SP1_METAL_LOGUP_CRATE__": "rust/metal-koalabear-logup",
+    "__SP1_METAL_AIR_CRATE__": "rust/metal-koalabear-air",
+    "__SP1_METAL_DISPATCH_HOOKS_CRATE__": "crates/metal-dispatch-hooks"
+  },
+  "patches": [
+    {
+      "package": "sp1-prover",
+      "version": "6.2.2",
+      "upstream_sha256": "3ba6d960746f9a6038834893dc5c774812c004fd846fcbf5dc00f1ea294c02ef",
+      "patch": "sp1-prover-6.2.2-wrap-pk-cache.patch"
+    },
+    {
+      "package": "sp1-hypercube",
+      "version": "6.5.0",
+      "upstream_sha256": "a23947547167b65c174ab9598abba4c1170994f720f022bee7319c79f26f1108",
+      "patch": "sp1-hypercube-6.5.0-metal-logup.patch"
+    },
+    {
+      "package": "sp1-recursion-gnark-ffi",
+      "version": "6.5.0",
+      "upstream_sha256": "f8dc21d4fd960704d6003eae026fcc1b96a2e86519138d12ef646338266a6be5",
+      "patch": "sp1-recursion-gnark-ffi-6.5.0-native-helper.patch"
+    },
+    {
+      "package": "slop-merkle-tree",
+      "version": "6.5.0",
+      "upstream_sha256": "661339ddb69fb332f3d746ea67188fe3d79fd2c4bba16610a10e6211755a000a",
+      "patch": "slop-merkle-tree-6.5.0-metal.patch"
+    }
+  ]
+}

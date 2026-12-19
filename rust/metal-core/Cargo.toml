@@ -1,0 +1,12 @@
+# Origin: hashberg-io/sp1-metal v1.0.0 (ff254ad2eaa0e5af113c4432fee69a86a5034ba5),
+# crates/sp1-metal-core/Cargo.toml (MIT OR Apache-2.0).
+
+[package]
+name = "metal-core"
+version = "0.1.0"
+edition = "2021"
+description = "Shared Apple Metal runtime primitives (zero-copy buffers, serialized shader compilation, command submission, and telemetry)"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+metal = "0.29"

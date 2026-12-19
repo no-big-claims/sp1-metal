@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/metal-dispatch-hooks",
     "crates/sp1-metal",
+    "rust/metal-core",
     "rust/metal-bn254-poseidon2",
     "rust/metal-koalabear-logup",
     "rust/metal-koalabear-air",

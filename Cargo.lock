@@ -481,6 +481,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "metal-core"
+version = "0.1.0"
+dependencies = [
+ "metal",
+]
+
+[[package]]
 name = "metal-dispatch-hooks"
 version = "0.1.0"
 

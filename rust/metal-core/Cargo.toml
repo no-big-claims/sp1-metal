@@ -10,3 +10,5 @@ license = "MIT OR Apache-2.0"
 
 [dependencies]
 metal = "0.29"
+metal-dispatch-hooks = { path = "../../crates/metal-dispatch-hooks" }
+thiserror = "1"

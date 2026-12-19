@@ -50,7 +50,6 @@
 
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::OnceLock;
 
 use metal::Buffer;
 
@@ -130,17 +129,11 @@ pub static ROUND_ARRAYS: Reuse = Reuse::new();
 /// on the third. A saving that changes sign between workloads is not one.
 /// `results/2026-08-29-m4-max-reuse-ab.md` is the measurement.
 ///
-/// `SP1_METAL_REUSE=1` still turns it on. Nothing below has changed; what
-/// changed is that the exposure is opt-in rather than paid by default for a
-/// return that could not be measured.
+/// Disabled in hardened No Big Claims builds so pointer-keyed buffer hand-offs
+/// cannot be re-enabled via environment variables and risk use-after-free.
 #[must_use]
 pub fn reusing() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var("SP1_METAL_REUSE")
-            .map(|v| v != "0")
-            .unwrap_or(false)
-    })
+    false
 }
 
 /// How many hand-offs may be in flight at once. A commitment encodes several

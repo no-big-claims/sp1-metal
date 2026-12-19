@@ -1,58 +1,50 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 // Origin: hashberg-io/sp1-metal v1.0.0 (ff254ad2eaa0e5af113c4432fee69a86a5034ba5),
-// crates/sp1-metal-core/src/queue.rs
-//! Committing without waiting, and why it does not work here.
+// crates/sp1-metal-core/src/queue.rs — hardened by No Big Claims with mandatory
+// MTLCommandBufferStatus + NSError checks and metal-dispatch-hooks telemetry.
+//! Synchronous Metal command submission with mandatory completion checks.
 //!
-//! Most of what this backend waits for, it does not read. A sumcheck round's
-//! fold writes the polynomial the next round reduces; the host never looks at
-//! it. Waiting for that write costs a round trip — 0.34 ms of it even with
-//! nothing else running, 1.6 ms with four shards proving — and a
-//! `MTLCommandQueue` runs its buffers in commit order, so a later dispatch on
-//! the same queue already sees the earlier one's writes. Eight and a half
-//! thread-seconds of a twelve second proof go on waits of exactly that shape.
-//!
-//! **It does not work, and the reason is worth keeping.** Both halves of the
-//! argument are per-thread: [`nocopy::thread_queue`](crate::nocopy::thread_queue)
-//! gives each thread its own queue, so commit order only orders that thread's
-//! dispatches, and the list of un-awaited buffers below is thread-local, so
-//! only that thread can wait for them. The data is not per-thread. SP1 proves a
-//! shard as a tokio task, and a task moves between worker threads — so a
-//! codeword written by a deferred buffer on one worker gets read by another,
-//! which has nothing to wait for and no ordering to rely on.
-//!
-//! What that looks like from outside is not a crash. Deferring only the
-//! Reed-Solomon encode, on a guest that runs a thousand steps, produces a
-//! *wrong proof* — `Query value mismatch` in the dense PCS, because the Merkle
-//! tree was built over a codeword that had not finished being written. The
-//! prover retries the shard, exhausts its retry budget, and the process then
-//! sits with every thread parked and nothing in Metal at all, which is what
-//! sent the first two attempts at diagnosis in the wrong direction.
-//!
-//! So [`deferring`] is off, and the switch exists to keep the experiment
-//! reproducible rather than to be turned on. Making this work needs the wait
-//! attached to the data — a pending buffer carried by the tensor it writes,
-//! waited for by whoever reads it — and not to the thread that happened to
-//! submit it. That is a different and much larger change than removing a
-//! `wait_until_completed`.
-//!
-//! [`submit`] is what everything uses meanwhile: it waits, and it also waits
-//! for anything left pending on this thread, so the two paths compose.
+//! Deferred cross-thread submission (`SP1_METAL_DEFER`) is permanently disabled
+//! because tokio shard tasks migrate across worker threads and thread-local
+//! deferred queues can allow a consumer to read an unfinished buffer (silent
+//! proof corruption). Every submission waits for completion, enforces
+//! `MTLCommandBufferStatus::Completed` with Objective-C `NSError` diagnostics,
+//! and optionally notifies `metal-dispatch-hooks` for authenticated telemetry.
 
 use std::cell::RefCell;
-use std::sync::OnceLock;
+use std::ffi::CStr;
+use std::os::raw::c_char;
 use std::time::Instant;
 
-use metal::objc::{msg_send, sel, sel_impl};
-use metal::{CommandBuffer, CommandBufferRef};
+use metal::objc::{msg_send, runtime::Object, sel, sel_impl};
+use metal::{CommandBuffer, CommandBufferRef, MTLCommandBufferStatus};
+use thiserror::Error;
 
 use crate::stats;
+
+/// Error returned when a Metal command buffer fails or a dispatch observer rejects it.
+#[derive(Debug, Error)]
+pub enum DispatchError {
+    /// Metal did not complete the command buffer cleanly.
+    #[error("Metal command failed with status {status:?} ({detail}; {context})")]
+    Command {
+        /// Final `MTLCommandBufferStatus` reported by Metal.
+        status: MTLCommandBufferStatus,
+        /// Objective-C `NSError` domain, code, and localized description when available.
+        detail: String,
+        /// Caller-supplied dispatch context (kernel, grid size, stage, timing).
+        context: String,
+    },
+    /// An authenticated `metal-dispatch-hooks` observer rejected or failed to record the dispatch.
+    #[error("dispatch observer failed: {0}")]
+    Observer(String),
+}
 
 thread_local! {
     /// Buffers this thread has committed and not yet waited for.
     ///
-    /// They complete in this order, so waiting for the last implies the rest;
-    /// the list waits for all of them anyway, because relying on that would be
-    /// relying on a guarantee this file does not need.
+    /// With deferred submission permanently disabled, this list remains empty
+    /// in normal operation, while keeping [`drain`] safe and checked.
     static PENDING: RefCell<Vec<CommandBuffer>> = const { RefCell::new(Vec::new()) };
 }
 
@@ -60,51 +52,72 @@ thread_local! {
 ///
 /// `GPUStartTime` and `GPUEndTime` are not bound by the metal crate, but they
 /// are ordinary Objective-C properties on `MTLCommandBuffer`.
+#[allow(unexpected_cfgs)]
 fn interval(cb: &CommandBufferRef) -> (f64, f64) {
     unsafe { (msg_send![cb, GPUStartTime], msg_send![cb, GPUEndTime]) }
 }
 
-/// Commits without waiting.
+/// Extracts the `NSError` domain, code, and localized description from a failed command buffer.
+#[allow(unexpected_cfgs)]
+pub fn command_buffer_error_detail(cb: &CommandBufferRef) -> String {
+    unsafe {
+        let err: *mut Object = msg_send![cb, error];
+        if err.is_null() {
+            return "no NSError".to_string();
+        }
+        let code: isize = msg_send![err, code];
+        let domain: *mut Object = msg_send![err, domain];
+        let domain_str = nsstring_to_string(domain);
+        let desc: *mut Object = msg_send![err, localizedDescription];
+        let desc_str = nsstring_to_string(desc);
+        format!(
+            "domain={domain_str} code={code} (0x{:08x}) desc={desc_str:?}",
+            code as u32
+        )
+    }
+}
+
+#[allow(unexpected_cfgs)]
+unsafe fn nsstring_to_string(nsstring: *mut Object) -> String {
+    if nsstring.is_null() {
+        return "<null>".to_string();
+    }
+    let ptr: *const c_char = msg_send![nsstring, UTF8String];
+    if ptr.is_null() {
+        return "<non-utf8>".to_string();
+    }
+    CStr::from_ptr(ptr).to_string_lossy().into_owned()
+}
+
+/// Verifies that `cb` completed cleanly, returning detailed `NSError` diagnostics otherwise.
+pub fn check_completed(cb: &CommandBufferRef, context: &str) -> Result<(), DispatchError> {
+    let status = cb.status();
+    if status != MTLCommandBufferStatus::Completed {
+        return Err(DispatchError::Command {
+            status,
+            detail: command_buffer_error_detail(cb),
+            context: context.to_string(),
+        });
+    }
+    Ok(())
+}
+
+/// Commits and waits synchronously.
 ///
-/// The caller must not read what the kernel writes. The next dispatch on this
-/// thread will see it; the host will not, until someone calls [`drain`].
+/// Deferred cross-thread submission is disabled for proof integrity, so this
+/// delegates directly to [`submit`].
 pub fn submit_deferred(cb: &CommandBufferRef) {
-    if !deferring() {
-        submit(cb);
-        return;
-    }
-    cb.commit();
-    let pending = PENDING.with(|p| {
-        p.borrow_mut().push(cb.to_owned());
-        p.borrow().len()
-    });
-    // A command queue serves a bounded number of command buffers, and a slot is
-    // held until its buffer is released -- so a buffer kept here holds one.
-    // In a correctly wired path this list holds one entry, because the next
-    // dispatch drains it; the cap is what turns a missing drain into a slower
-    // proof rather than a queue that never hands out another buffer.
-    if pending >= MAX_PENDING {
-        drain();
-    }
+    submit(cb);
 }
 
-/// How many command buffers may sit un-awaited before one is waited for.
-const MAX_PENDING: usize = 4;
-
-/// Whether deferring is on, read once. **Off, and see the module note.**
-///
-/// `SP1_METAL_DEFER=1` reproduces the failure: a wrong proof rather than a
-/// crash, because the wait is tied to the thread and the data is not.
+/// Deferred submission is permanently disabled in hardened builds.
+#[must_use]
 pub fn deferring() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var("SP1_METAL_DEFER")
-            .map(|v| v != "0")
-            .unwrap_or(false)
-    })
+    false
 }
 
-/// Waits for everything this thread has committed and not yet waited for.
+/// Waits for everything this thread has committed and not yet waited for,
+/// panicking with full `NSError` diagnostics if any command buffer failed.
 ///
 /// Returns the seconds spent waiting, which is zero when nothing was pending.
 pub fn drain() -> f64 {
@@ -117,9 +130,10 @@ pub fn drain() -> f64 {
         cb.wait_until_completed();
     }
     let wall = start.elapsed().as_secs_f64();
-    // The wait belongs to the drain, not to any one buffer, so it is recorded
-    // once; each buffer still contributes its own interval to device busy.
     for (i, cb) in pending.iter().enumerate() {
+        if let Err(err) = check_completed(cb, &format!("metal-core::drain[{i}]")) {
+            panic!("{err}");
+        }
         let (t0, t1) = interval(cb);
         stats::record_dispatch(if i == 0 { wall } else { 0.0 }, t1 - t0);
         stats::record_interval(t0, t1);
@@ -127,25 +141,149 @@ pub fn drain() -> f64 {
     wall
 }
 
-/// Commits and waits, for a caller that is about to read the result.
-///
-/// Anything already deferred on this thread is waited for too, since it was
-/// committed first and this buffer runs behind it regardless.
+/// Commits `cb`, waits for completion, enforces `MTLCommandBufferStatus::Completed`,
+/// and records GPU timing telemetry.
 ///
 /// Returns `(seconds spent waiting, this buffer's GPU seconds)`.
-pub fn submit(cb: &CommandBufferRef) -> (f64, f64) {
+pub fn try_submit(cb: &CommandBufferRef, context: &str) -> Result<(f64, f64), DispatchError> {
     let start = Instant::now();
     cb.commit();
-    // Whether giving the device access to a buffer is charged to the host here
-    // or to the driver afterwards decides whether not waiting could ever help.
     let committed = start.elapsed().as_secs_f64();
     let deferred = drain();
     cb.wait_until_completed();
     let wall = start.elapsed().as_secs_f64() - deferred;
+    let rich_context = format!("{context} elapsed_ms={:.3}", wall * 1000.0);
+    check_completed(cb, &rich_context)?;
     crate::tally::record("queue: commit", 0, (committed * 1e9) as u64);
     crate::tally::record("queue: wait", 0, ((wall - committed).max(0.0) * 1e9) as u64);
     let (t0, t1) = interval(cb);
     stats::record_dispatch(wall, t1 - t0);
     stats::record_interval(t0, t1);
-    (wall, t1 - t0)
+    Ok((wall, t1 - t0))
+}
+
+/// Commits `cb`, waits for completion, enforces `MTLCommandBufferStatus::Completed`,
+/// and reports the completed dispatch to `metal-dispatch-hooks`.
+///
+/// Returns `(seconds spent waiting, this buffer's GPU seconds)`.
+pub fn submit_stage(
+    cb: &CommandBufferRef,
+    stage: &str,
+    device_name: &str,
+    context: &str,
+) -> Result<(f64, f64), DispatchError> {
+    let timing = try_submit(cb, context)?;
+    metal_dispatch_hooks::notify_dispatch_completed(stage, device_name)
+        .map_err(DispatchError::Observer)?;
+    Ok(timing)
+}
+
+/// Like [`submit_stage`], but panics immediately if Metal or the dispatch observer fails.
+///
+/// Intended for infallible upstream trait boundaries where silent CPU fallback is forbidden.
+pub fn submit_stage_or_panic(
+    cb: &CommandBufferRef,
+    stage: &str,
+    device_name: &str,
+    context: &str,
+) -> (f64, f64) {
+    submit_stage(cb, stage, device_name, context)
+        .unwrap_or_else(|err| panic!("mandatory Metal dispatch failed for stage {stage:?}: {err}"))
+}
+
+/// Commits and waits, panicking with full `NSError` diagnostics if Metal fails.
+///
+/// Prefer [`submit_stage`] or [`submit_stage_or_panic`] at proving stage
+/// boundaries so `metal-dispatch-hooks` records authenticated GPU evidence.
+///
+/// Returns `(seconds spent waiting, this buffer's GPU seconds)`.
+pub fn submit(cb: &CommandBufferRef) -> (f64, f64) {
+    try_submit(cb, "metal-core::submit")
+        .unwrap_or_else(|err| panic!("mandatory Metal dispatch failed: {err}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use metal::Device;
+    use std::sync::{Arc, Mutex};
+
+    static HOOK_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn deferring_is_permanently_disabled() {
+        assert!(!deferring());
+    }
+
+    #[test]
+    fn check_completed_rejects_uncommitted_command_buffer_with_context() {
+        let Some(device) = Device::system_default() else {
+            return;
+        };
+        let queue = device.new_command_queue();
+        let cb = queue.new_command_buffer();
+        let err = check_completed(cb, "op=unit-test").expect_err("uncommitted buffer must fail");
+        match err {
+            DispatchError::Command {
+                status,
+                detail,
+                context,
+            } => {
+                assert_eq!(status, MTLCommandBufferStatus::NotEnqueued);
+                assert_eq!(detail, "no NSError");
+                assert_eq!(context, "op=unit-test");
+            }
+            other => panic!("unexpected error variant: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn submit_stage_reports_to_dispatch_observer_and_records_gpu_time() {
+        let _guard = HOOK_TEST_LOCK.lock().unwrap();
+        let Some(device) = Device::system_default() else {
+            return;
+        };
+        let events = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+        let sink = Arc::clone(&events);
+        metal_dispatch_hooks::set_dispatch_observer(Some(Arc::new(move |dispatch| {
+            sink.lock()
+                .unwrap()
+                .push((dispatch.stage.to_string(), dispatch.device.to_string()));
+            Ok(())
+        })));
+
+        let queue = device.new_command_queue();
+        let cb = queue.new_command_buffer();
+        let result = submit_stage(cb, "inner-merkle", device.name(), "op=noop-test");
+        metal_dispatch_hooks::set_dispatch_observer(None);
+
+        let (wall, _gpu) = result.expect("empty command buffer should complete");
+        assert!(wall >= 0.0);
+        let recorded = events.lock().unwrap();
+        assert_eq!(
+            recorded.as_slice(),
+            &[("inner-merkle".to_string(), device.name().to_string())]
+        );
+    }
+
+    #[test]
+    fn submit_stage_propagates_observer_error_without_panicking() {
+        let _guard = HOOK_TEST_LOCK.lock().unwrap();
+        let Some(device) = Device::system_default() else {
+            return;
+        };
+        metal_dispatch_hooks::set_dispatch_observer(Some(Arc::new(|dispatch| {
+            Err(format!("rejected stage {}", dispatch.stage))
+        })));
+
+        let queue = device.new_command_queue();
+        let cb = queue.new_command_buffer();
+        let result = submit_stage(cb, "logup", device.name(), "op=observer-err-test");
+        metal_dispatch_hooks::set_dispatch_observer(None);
+
+        match result {
+            Err(DispatchError::Observer(msg)) => assert_eq!(msg, "rejected stage logup"),
+            other => panic!("expected Observer error, got {other:?}"),
+        }
+    }
 }

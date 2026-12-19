@@ -27,7 +27,7 @@
 //!
 //! ```ignore
 //! if let Some(hit) = cache.lock().unwrap().get(key) { return hit.clone(); }
-//! let _guard = sp1_metal_core::compile::lock();
+//! let _guard = metal_core::compile::lock();
 //! // Re-check: another thread may have compiled this while we queued.
 //! if let Some(hit) = cache.lock().unwrap().get(key) { return hit.clone(); }
 //! let pipeline = device.new_compute_pipeline_state_with_function(&f);

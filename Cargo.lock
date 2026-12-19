@@ -485,6 +485,8 @@ name = "metal-core"
 version = "0.1.0"
 dependencies = [
  "metal",
+ "metal-dispatch-hooks",
+ "thiserror",
 ]
 
 [[package]]

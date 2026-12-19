@@ -15,5 +15,6 @@ slop-algebra = ">=6.4.0, <=6.5.0"
 slop-koala-bear = ">=6.4.0, <=6.5.0"
 
 [dev-dependencies]
+metal-dispatch-hooks = { path = "../../crates/metal-dispatch-hooks" }
 slop-challenger = ">=6.4.0, <=6.5.0"
 slop-symmetric = ">=6.4.0, <=6.5.0"

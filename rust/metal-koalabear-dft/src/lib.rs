@@ -1,14 +1,9 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 // Origin: hashberg-io/sp1-metal v1.0.0 (ff254ad2eaa0e5af113c4432fee69a86a5034ba5),
-// crates/vendor/slop-dft/src/metal.rs.
-//! The Reed-Solomon encode, on the GPU.
-//!
-//! What upstream computes is not a coset LDE. `dft(src, log_blowup,
-//! BitReversed, 0)` zero-pads each column to `rows << log_blowup`, takes a
-//! forward DFT, and bit-reverses the rows. Decimation-in-frequency takes
-//! natural-order input to bit-reversed output as it stands, so matching that
-//! convention costs no permutation: the kernels are Gentleman-Sande and the
-//! result is equal to upstream's element for element.
+// crates/vendor/slop-dft/src/metal.rs — hardened by No Big Claims with build-time
+// embedded metallib, mandatory GPU execution (no CPU disable switch or silent
+// device fallback), NSError completion checks, and metal-dispatch-hooks telemetry.
+//! Reed-Solomon decimation-in-frequency encoding over KoalaBear on Apple Metal.
 
 use std::any::TypeId;
 use std::collections::HashMap;
@@ -17,8 +12,8 @@ use std::sync::{Mutex, OnceLock};
 use metal::{
     Buffer, ComputeCommandEncoderRef, ComputePipelineState, Device, MTLResourceOptions, MTLSize,
 };
-use metal_core::stats::{self, Input, Output, Phase};
-use metal_core::{handoff, nocopy, queue};
+use metal_core::stats::{self, Output, Phase};
+use metal_core::{nocopy, queue};
 use slop_algebra::TwoAdicField;
 
 /// Threads per threadgroup, matching the tiled kernel's assumption of 256.
@@ -32,6 +27,9 @@ const TILE_STAGES: usize = 6;
 
 /// Below this a dispatch and its round trip cost more than the transform saves.
 const MIN_CELLS: usize = 1 << 14;
+
+#[cfg(target_os = "macos")]
+const METALLIB: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/koalabear_dft.metallib"));
 
 /// Kernel parameters, matching `DifParams` in the shader.
 #[repr(C)]
@@ -52,55 +50,42 @@ struct Context {
     twiddles: Mutex<HashMap<usize, Buffer>>,
 }
 
-fn shader_source() -> String {
-    let header = include_str!("../../../kernels/metal/shaders/koalabear_field.h");
-    let body = include_str!("../../../kernels/metal/shaders/koalabear_dft.metal");
-    let body = body.replace("#include \"koalabear_field.h\"", "");
-    format!("{header}\n{body}")
-}
-
-fn context() -> Option<&'static Context> {
-    static CTX: OnceLock<Option<Context>> = OnceLock::new();
+fn context() -> &'static Context {
+    static CTX: OnceLock<Context> = OnceLock::new();
     CTX.get_or_init(|| {
-        let device = Device::system_default()?;
+        let device =
+            Device::system_default().expect("mandatory Metal device unavailable for KoalaBear DFT");
         let start = std::time::Instant::now();
         let _compiling = metal_core::compile::lock();
         let library = device
-            .new_library_with_source(&shader_source(), &metal::CompileOptions::new())
-            .ok()?;
-        stats::record_compile(start.elapsed().as_secs_f64());
-        let pso = |name: &str| -> Option<ComputePipelineState> {
-            let f = library.get_function(name, None).ok()?;
-            device.new_compute_pipeline_state_with_function(&f).ok()
+            .new_library_with_data(METALLIB)
+            .expect("failed to load embedded KoalaBear DFT metallib");
+        let pso = |name: &str| {
+            let f = library
+                .get_function(name, None)
+                .unwrap_or_else(|e| panic!("missing Metal kernel {name}: {e}"));
+            device
+                .new_compute_pipeline_state_with_function(&f)
+                .unwrap_or_else(|e| panic!("failed to create pipeline for {name}: {e}"))
         };
-        Some(Context {
-            spread: pso("dif_spread")?,
-            stage: pso("dif_stage")?,
-            stage4: pso("dif_stage4")?,
-            tail: pso("dif_tail")?,
+        let ctx = Context {
+            spread: pso("dif_spread"),
+            stage: pso("dif_stage"),
+            stage4: pso("dif_stage4"),
+            tail: pso("dif_tail"),
             twiddles: Mutex::new(HashMap::new()),
             device,
-        })
+        };
+        stats::record_compile(start.elapsed().as_secs_f64());
+        ctx
     })
-    .as_ref()
 }
 
-/// How the encode is switched, read once.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Mode {
-    Cpu,
-    Gpu,
-    /// Run both and compare every codeword, which is slower than either.
-    Check,
-}
-
-fn mode() -> Mode {
-    static MODE: OnceLock<Mode> = OnceLock::new();
-    *MODE.get_or_init(|| match std::env::var("SP1_METAL_ENCODE").as_deref() {
-        Ok("0") => Mode::Cpu,
-        Ok("check") => Mode::Check,
-        _ => Mode::Gpu,
-    })
+/// Parity-check toggle (`SP1_METAL_ENCODE=check` runs both GPU and CPU and compares).
+/// Disabling GPU execution is intentionally unsupported.
+fn check_enabled() -> bool {
+    static CHECK: OnceLock<bool> = OnceLock::new();
+    *CHECK.get_or_init(|| std::env::var("SP1_METAL_ENCODE").as_deref() == Ok("check"))
 }
 
 /// Whether the tiled tail applies: it needs its six stages to be below the ones
@@ -219,7 +204,7 @@ fn encode_dif(
     }
 }
 
-/// Whether this call is one the kernels compute exactly.
+/// Whether this call matches the exact KoalaBear BitReversed DFT shape handled on GPU.
 fn eligible<F: TwoAdicField>(
     rows: usize,
     cols: usize,
@@ -228,7 +213,7 @@ fn eligible<F: TwoAdicField>(
     bit_reversed: bool,
     dim: usize,
 ) -> bool {
-    if mode() == Mode::Cpu || TypeId::of::<F>() != TypeId::of::<p3_koala_bear::KoalaBear>() {
+    if TypeId::of::<F>() != TypeId::of::<p3_koala_bear::KoalaBear>() {
         return false;
     }
     if dim != 0 || !bit_reversed || shift != F::one() {
@@ -238,6 +223,10 @@ fn eligible<F: TwoAdicField>(
 }
 
 /// Runs the encode on the GPU, writing `((rows << log_blowup) * cols)` elements into `dst_ptr`.
+///
+/// Returns `false` only for unsupported shapes/fields or below `MIN_CELLS`. For all
+/// eligible KoalaBear transforms, Metal execution is mandatory and panics on GPU or
+/// dispatch-observer failure.
 ///
 /// # Safety
 /// `dst_ptr` must point to uniquely borrowed writable memory with room for at least
@@ -259,9 +248,7 @@ pub unsafe fn coset_dft_into_raw<F: TwoAdicField>(
         if !eligible(rows, cols, shift, log_blowup, bit_reversed, dim) {
             return false;
         }
-        let Some(ctx) = context() else {
-            return false;
-        };
+        let ctx = context();
         assert_eq!(src.len(), rows * cols, "source length mismatch");
         let n = rows << log_blowup;
         let total = n * cols;
@@ -270,28 +257,14 @@ pub unsafe fn coset_dft_into_raw<F: TwoAdicField>(
 
         let in_bytes = rows * cols * 4;
         let out_bytes = n * cols * 4;
-        let start = std::time::Instant::now();
         let b_src = nocopy::read_only(
             &ctx.device,
             std::slice::from_raw_parts(src.as_ptr().cast::<u8>(), in_bytes),
-        );
-        let upload = start.elapsed().as_nanos() as u64;
-        stats::record_input(
-            if nocopy::takeable(src.as_ptr().cast()) {
-                Input::Wrapped
-            } else {
-                Input::Copied
-            },
-            in_bytes,
-            upload,
         );
         let (b_dst, direct) = nocopy::write_into(
             &ctx.device,
             std::slice::from_raw_parts_mut(dst_ptr.cast::<u8>(), out_bytes),
         );
-        if direct {
-            handoff::keep(dst_ptr.cast::<u8>(), out_bytes, &b_dst);
-        }
         let tw = twiddles::<F>(ctx, n);
 
         let queue = nocopy::thread_queue(&ctx.device);
@@ -299,18 +272,12 @@ pub unsafe fn coset_dft_into_raw<F: TwoAdicField>(
         let enc = cb.new_compute_command_encoder();
         encode_dif(enc, ctx, &b_src, &b_dst, &tw, rows, cols, log_blowup);
         enc.end_encoding();
-        if direct && !checking() {
-            queue::submit_deferred(cb);
-            stats::record_output(Output::Direct, out_bytes, 0);
-        } else {
-            queue::submit(cb);
-        }
 
-        if direct {
-            if checking() {
-                stats::record_output(Output::Direct, out_bytes, 0);
-            }
-        } else {
+        let context_str =
+            format!("op=koalabear_dft rows={rows} cols={cols} log_blowup={log_blowup}");
+        queue::submit_stage_or_panic(cb, "inner-merkle", ctx.device.name(), &context_str);
+
+        if !direct {
             let start = std::time::Instant::now();
             std::ptr::copy_nonoverlapping(
                 b_dst.contents().cast::<u8>(),
@@ -326,7 +293,7 @@ pub unsafe fn coset_dft_into_raw<F: TwoAdicField>(
 /// Whether every codeword should also be computed on the CPU and compared.
 #[must_use]
 pub fn checking() -> bool {
-    mode() == Mode::Check
+    check_enabled()
 }
 
 #[cfg(test)]
@@ -338,6 +305,7 @@ mod tests {
     use p3_matrix::Matrix;
     use slop_algebra::AbstractField;
     use slop_koala_bear::KoalaBear;
+    use std::sync::{Arc, Mutex};
 
     fn check_shape(rows: usize, cols: usize, log_blowup: usize) {
         assert_eq!(
@@ -383,19 +351,46 @@ mod tests {
 
     #[test]
     fn tiled_tail_shape_matches_p3_dft() {
-        // rows=256, cols=128, log_blowup=2 -> n=1024, uses dif_tail (64x64) + dif_stage4.
         check_shape(256, 128, 2);
     }
 
     #[test]
     fn non_tiled_shape_matches_p3_dft() {
-        // cols=37 (not multiple of 64), log_blowup=2 -> exercises odd radix-2 + radix-4 without tail.
         check_shape(512, 37, 2);
     }
 
     #[test]
     fn blowup_one_shape_matches_p3_dft() {
-        // log_blowup=1, even stages + tiled tail.
         check_shape(512, 64, 1);
+    }
+
+    #[test]
+    fn notifies_inner_merkle_dispatch_hook() {
+        let stages = Arc::new(Mutex::new(Vec::<String>::new()));
+        let sink = Arc::clone(&stages);
+        metal_dispatch_hooks::set_dispatch_observer(Some(Arc::new(move |dispatch| {
+            sink.lock().unwrap().push(dispatch.stage.to_string());
+            Ok(())
+        })));
+        let rows = 256;
+        let cols = 64;
+        let src = vec![KoalaBear::from_canonical_u32(3); rows * cols];
+        let mut out = Vec::<KoalaBear>::with_capacity((rows << 2) * cols);
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+            coset_dft_into_raw(
+                &src,
+                rows,
+                cols,
+                out.as_mut_ptr(),
+                out.capacity(),
+                KoalaBear::one(),
+                2,
+                true,
+                0,
+            )
+        }));
+        metal_dispatch_hooks::set_dispatch_observer(None);
+        assert!(res.expect("DFT dispatch should succeed"));
+        assert!(stages.lock().unwrap().iter().any(|s| s == "inner-merkle"));
     }
 }

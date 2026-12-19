@@ -1,25 +1,14 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 // Origin: hashberg-io/sp1-metal v1.0.0 (ff254ad2eaa0e5af113c4432fee69a86a5034ba5),
-// crates/sp1-metal-probes/src/commit.rs and probes/poseidon2.rs.
-//! slop's Merkle tree commitment, built on the GPU.
-//!
-//! What this reproduces exactly, because the commitment has to match:
-//!
-//! - the leaf layer is padded to a power of two with **zero** digests, which is
-//!   what `first_digest_layer` does for rows past the matrix height;
-//! - a leaf absorbs every tensor's row in order, so tensors are gathered into
-//!   one interleaved buffer first;
-//! - every layer is kept, since they are the prover data the opening proofs
-//!   walk.
-//!
-//! The final `compress([root, hash([log_height, total_width])])` is left to the
-//! caller on the CPU: it is two permutations, and doing it with slop's own
-//! hasher removes any chance of the commitment differing.
+// crates/sp1-metal-probes/src/commit.rs and probes/poseidon2.rs — hardened by
+// No Big Claims with build-time embedded metallib, serialized pipeline creation,
+// mandatory MTLCommandBufferStatus/NSError checks, and metal-dispatch-hooks telemetry.
+//! Single-submission whole-tree KoalaBear Poseidon2 Merkle commitment on Apple Metal.
 
 use std::sync::OnceLock;
 
 use metal::{Buffer, CommandQueue, ComputePipelineState, Device, MTLResourceOptions, MTLSize};
-use metal_core::{handoff, nocopy, queue, stats};
+use metal_core::{nocopy, queue, stats};
 use slop_algebra::PrimeField32;
 use slop_koala_bear::{
     KoalaBear, KoalaBear_BEGIN_EXT_CONSTS, KoalaBear_END_EXT_CONSTS, KoalaBear_PARTIAL_CONSTS,
@@ -27,6 +16,9 @@ use slop_koala_bear::{
 
 const THREADS: u64 = 256;
 const KB_P: u64 = 0x7f00_0001;
+
+#[cfg(target_os = "macos")]
+const METALLIB: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/koalabear_merkle.metallib"));
 
 fn to_monty(x: KoalaBear) -> u32 {
     (((x.as_canonical_u32() as u64) << 32) % KB_P) as u32
@@ -47,13 +39,6 @@ fn rc_monty() -> Vec<u32> {
     rc
 }
 
-fn shader_src() -> String {
-    let header = include_str!("../../../kernels/metal/shaders/koalabear_field.h");
-    let body = include_str!("../../../kernels/metal/shaders/koalabear_merkle.metal");
-    let body = body.replace("#include \"koalabear_field.h\"", "");
-    format!("{header}\n{body}")
-}
-
 struct Context {
     device: Device,
     gather: ComputePipelineState,
@@ -71,16 +56,19 @@ impl Context {
 fn context() -> &'static Context {
     static CTX: OnceLock<Context> = OnceLock::new();
     CTX.get_or_init(|| {
-        let device = Device::system_default().expect("no Metal device found");
+        let device = Device::system_default()
+            .expect("mandatory Metal device unavailable for KoalaBear Merkle commit");
         let _compiling = metal_core::compile::lock();
         let library = device
-            .new_library_with_source(&shader_src(), &metal::CompileOptions::new())
-            .expect("shader compilation failed");
+            .new_library_with_data(METALLIB)
+            .expect("failed to load embedded KoalaBear Merkle metallib");
         let pso = |name: &str| {
-            let f = library.get_function(name, None).expect("kernel not found");
+            let f = library
+                .get_function(name, None)
+                .unwrap_or_else(|e| panic!("missing Metal kernel {name}: {e}"));
             device
                 .new_compute_pipeline_state_with_function(&f)
-                .expect("pipeline")
+                .unwrap_or_else(|e| panic!("failed to create pipeline for {name}: {e}"))
         };
         let rc = rc_monty();
         let round_constants = device.new_buffer_with_data(
@@ -98,7 +86,7 @@ fn context() -> &'static Context {
     })
 }
 
-/// Whether this build can reach a Metal device at all.
+/// Whether this machine exposes an Apple Metal device.
 #[must_use]
 pub fn available() -> bool {
     Device::system_default().is_some()
@@ -115,45 +103,25 @@ fn dispatch(enc: &metal::ComputeCommandEncoderRef, n: u64) {
     );
 }
 
-/// Takes a slice of Montgomery words without copying when it can.
+/// Takes a slice of Montgomery words without copying when page-aligned.
 fn upload(device: &Device, words: &[u32]) -> Buffer {
     let bytes = std::mem::size_of_val(words);
-    let start = std::time::Instant::now();
-    if let Some(buffer) = handoff::take(words.as_ptr().cast(), bytes) {
-        stats::record_input(stats::Input::Resident, bytes, 0);
-        return buffer;
+    // SAFETY: `words` remains alive and immutable until `submit_stage_or_panic`
+    // completes before `digest_layers` returns.
+    unsafe {
+        nocopy::read_only(
+            device,
+            std::slice::from_raw_parts(words.as_ptr().cast::<u8>(), bytes),
+        )
     }
-    if bytes > 0 && nocopy::takeable(words.as_ptr().cast()) {
-        stats::record_input(stats::Input::Wrapped, bytes, 0);
-        return device.new_buffer_with_bytes_no_copy(
-            words.as_ptr().cast(),
-            bytes as u64,
-            MTLResourceOptions::StorageModeShared,
-            None,
-        );
-    }
-    queue::drain();
-    let buffer = device.new_buffer_with_data(
-        words.as_ptr().cast(),
-        bytes.max(1) as u64,
-        MTLResourceOptions::StorageModeShared,
-    );
-    stats::record_input(
-        stats::Input::Copied,
-        bytes,
-        start.elapsed().as_nanos() as u64,
-    );
-    buffer
 }
 
-/// Builds every digest layer of the tree slop would build, bottom up.
+/// Builds every digest layer of the KoalaBear Poseidon2 Merkle tree in one
+/// Metal command buffer submission.
 ///
-/// `tensors` gives each tensor's Montgomery words and its width; all of them
-/// have `rows` rows, which is what upstream asserts before committing. Layer
-/// zero has `rows.next_power_of_two()` entries; the last has one.
-///
-/// Returns `None` when there is nothing to commit to, leaving the caller to
-/// fall back to the CPU committer.
+/// Returns `None` only for degenerate empty inputs (`rows == 0`, no tensors, or
+/// zero total width). For all non-empty inputs, Metal execution is mandatory and
+/// panics immediately if the GPU or dispatch observer fails.
 #[must_use]
 pub fn digest_layers(tensors: &[(&[u32], usize)], rows: usize) -> Option<Vec<Vec<[u32; 8]>>> {
     if rows == 0 || tensors.is_empty() {
@@ -254,7 +222,11 @@ pub fn digest_layers(tensors: &[(&[u32], usize)], rows: usize) -> Option<Vec<Vec
             dispatch(enc, parents as u64);
             enc.end_encoding();
         }
-        queue::submit(cb);
+        let context_str = format!(
+            "op=koalabear_merkle rows={rows} total_width={total_width} tensors={}",
+            tensors.len()
+        );
+        queue::submit_stage_or_panic(cb, "inner-merkle", ctx.device.name(), &context_str);
 
         let start = std::time::Instant::now();
         let mut copied = 0usize;
@@ -292,6 +264,7 @@ mod tests {
     use slop_challenger::IopCtx;
     use slop_koala_bear::KoalaBearDegree4Duplex;
     use slop_symmetric::{CryptographicHasher, PseudoCompressionFunction};
+    use std::sync::{Arc, Mutex};
 
     fn words(xs: &[KoalaBear]) -> &[u32] {
         unsafe { std::slice::from_raw_parts(xs.as_ptr().cast::<u32>(), xs.len()) }
@@ -318,7 +291,6 @@ mod tests {
             })
             .collect();
 
-        // Build CPU reference layers matching slop_merkle_tree::first_digest_layer + compress.
         let padded = rows.next_power_of_two();
         let mut cpu_layers: Vec<Vec<[KoalaBear; 8]>> = Vec::new();
         let mut leaves = vec![[KoalaBear::zero(); 8]; padded];
@@ -377,5 +349,20 @@ mod tests {
     #[test]
     fn a_wide_row_absorbs_in_several_chunks() {
         check(&[40], 256);
+    }
+
+    #[test]
+    fn notifies_inner_merkle_dispatch_hook() {
+        let stages = Arc::new(Mutex::new(Vec::<String>::new()));
+        let sink = Arc::clone(&stages);
+        metal_dispatch_hooks::set_dispatch_observer(Some(Arc::new(move |dispatch| {
+            sink.lock().unwrap().push(dispatch.stage.to_string());
+            Ok(())
+        })));
+        let data = vec![KoalaBear::from_canonical_u32(7); 64 * 8];
+        let result = std::panic::catch_unwind(|| digest_layers(&[(words(&data), 8)], 64));
+        metal_dispatch_hooks::set_dispatch_observer(None);
+        assert!(result.expect("dispatch should succeed").is_some());
+        assert!(stages.lock().unwrap().iter().any(|s| s == "inner-merkle"));
     }
 }

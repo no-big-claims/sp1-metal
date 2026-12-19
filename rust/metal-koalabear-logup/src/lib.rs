@@ -2,10 +2,16 @@
 //! SP1 v6 logup/GKR sumcheck.
 
 use metal::{
-    objc::rc::autoreleasepool, Buffer, CommandQueue, ComputePipelineState, Device,
-    MTLCommandBufferStatus, MTLResourceOptions, MTLSize,
+    objc::{msg_send, rc::autoreleasepool, runtime::Object, sel, sel_impl},
+    Buffer, CommandBufferRef, CommandQueue, ComputePipelineState, Device, MTLCommandBufferStatus,
+    MTLResourceOptions, MTLSize,
 };
-use std::{ffi::c_void, mem::size_of};
+use std::{
+    ffi::{c_void, CStr},
+    mem::size_of,
+    os::raw::c_char,
+    time::Instant,
+};
 use thiserror::Error;
 
 const THREADGROUP_WIDTH: usize = 256;
@@ -36,8 +42,12 @@ pub enum LogupMetalError {
     Pipeline(String),
     #[error("invalid logup buffers: {0}")]
     InvalidBuffers(String),
-    #[error("Metal command failed with status {0:?}")]
-    Command(MTLCommandBufferStatus),
+    #[error("Metal command failed with status {status:?} ({detail}; {context})")]
+    Command {
+        status: MTLCommandBufferStatus,
+        detail: String,
+        context: String,
+    },
     #[error("dispatch observer failed: {0}")]
     Observer(String),
 }
@@ -254,10 +264,18 @@ impl MetalLogupReducer {
             MTLSize::new(THREADGROUP_WIDTH as u64, 1, 1),
         );
         encoder.end_encoding();
+        let started = Instant::now();
         command_buffer.commit();
         command_buffer.wait_until_completed();
         if command_buffer.status() != MTLCommandBufferStatus::Completed {
-            return Err(LogupMetalError::Command(command_buffer.status()));
+            return Err(LogupMetalError::Command {
+                status: command_buffer.status(),
+                detail: command_buffer_error_detail(command_buffer),
+                context: format!(
+                    "values={value_len} width={width} row_pairs={row_pairs} groups={group_count} elapsed_ms={:.3}",
+                    started.elapsed().as_secs_f64() * 1000.0,
+                ),
+            });
         }
         metal_dispatch_hooks::notify_dispatch_completed("logup", self.device_name())
             .map_err(LogupMetalError::Observer)?;
@@ -275,6 +293,38 @@ impl MetalLogupReducer {
             total.eq_sum = add_ext(total.eq_sum, output.eq_sum);
         }
         Ok([total.eval_zero, total.eval_half, total.eq_sum])
+    }
+}
+
+#[allow(unexpected_cfgs)]
+fn command_buffer_error_detail(cb: &CommandBufferRef) -> String {
+    unsafe {
+        let err: *mut Object = msg_send![cb, error];
+        if err.is_null() {
+            return "no NSError".to_string();
+        }
+        let code: isize = msg_send![err, code];
+        let domain: *mut Object = msg_send![err, domain];
+        let domain_str = nsstring_to_string(domain);
+        let desc: *mut Object = msg_send![err, localizedDescription];
+        let desc_str = nsstring_to_string(desc);
+        format!(
+            "domain={domain_str} code={code} (0x{:08x}) desc={desc_str:?}",
+            code as u32
+        )
+    }
+}
+
+#[allow(unexpected_cfgs)]
+unsafe fn nsstring_to_string(obj: *mut Object) -> String {
+    if obj.is_null() {
+        return "<nil>".to_string();
+    }
+    let ptr: *const c_char = msg_send![obj, UTF8String];
+    if ptr.is_null() {
+        "<nil>".to_string()
+    } else {
+        CStr::from_ptr(ptr).to_string_lossy().into_owned()
     }
 }
 

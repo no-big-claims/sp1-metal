@@ -2,13 +2,19 @@
 //! by SP1 v6 inner Merkle commitments.
 
 use metal::{
-    objc::rc::autoreleasepool, Buffer, CommandQueue, ComputePipelineState, Device,
-    MTLCommandBufferStatus, MTLResourceOptions, MTLSize,
+    objc::{msg_send, rc::autoreleasepool, runtime::Object, sel, sel_impl},
+    Buffer, CommandBufferRef, CommandQueue, ComputePipelineState, Device, MTLCommandBufferStatus,
+    MTLResourceOptions, MTLSize,
 };
 use slop_koala_bear::{
     KoalaBear, KoalaBear_BEGIN_EXT_CONSTS, KoalaBear_END_EXT_CONSTS, KoalaBear_PARTIAL_CONSTS,
 };
-use std::{ffi::c_void, mem::size_of};
+use std::{
+    ffi::{c_void, CStr},
+    mem::size_of,
+    os::raw::c_char,
+    time::Instant,
+};
 use thiserror::Error;
 
 #[repr(C)]
@@ -31,8 +37,12 @@ pub enum Poseidon2Error {
     InvalidDimensions { actual: usize, expected: usize },
     #[error("digest count {0} must be a non-zero even number")]
     InvalidDigestCount(usize),
-    #[error("Metal command failed with status {0:?}")]
-    Command(MTLCommandBufferStatus),
+    #[error("Metal command failed with status {status:?} ({detail}; {context})")]
+    Command {
+        status: MTLCommandBufferStatus,
+        detail: String,
+        context: String,
+    },
     #[error("dispatch observer failed: {0}")]
     Observer(String),
 }
@@ -202,14 +212,54 @@ impl MetalKoalaBearPoseidon2 {
             MTLSize::new(group_width, 1, 1),
         );
         encoder.end_encoding();
+        let started = Instant::now();
         command_buffer.commit();
         command_buffer.wait_until_completed();
         if command_buffer.status() != MTLCommandBufferStatus::Completed {
-            return Err(Poseidon2Error::Command(command_buffer.status()));
+            return Err(Poseidon2Error::Command {
+                status: command_buffer.status(),
+                detail: command_buffer_error_detail(command_buffer),
+                context: format!(
+                    "threads={thread_count} group_width={group_width} elapsed_ms={:.3}",
+                    started.elapsed().as_secs_f64() * 1000.0,
+                ),
+            });
         }
         metal_dispatch_hooks::notify_dispatch_completed("inner-merkle", self.device_name())
             .map_err(Poseidon2Error::Observer)?;
         Ok(())
+    }
+}
+
+#[allow(unexpected_cfgs)]
+fn command_buffer_error_detail(cb: &CommandBufferRef) -> String {
+    unsafe {
+        let err: *mut Object = msg_send![cb, error];
+        if err.is_null() {
+            return "no NSError".to_string();
+        }
+        let code: isize = msg_send![err, code];
+        let domain: *mut Object = msg_send![err, domain];
+        let domain_str = nsstring_to_string(domain);
+        let desc: *mut Object = msg_send![err, localizedDescription];
+        let desc_str = nsstring_to_string(desc);
+        format!(
+            "domain={domain_str} code={code} (0x{:08x}) desc={desc_str:?}",
+            code as u32
+        )
+    }
+}
+
+#[allow(unexpected_cfgs)]
+unsafe fn nsstring_to_string(obj: *mut Object) -> String {
+    if obj.is_null() {
+        return "<nil>".to_string();
+    }
+    let ptr: *const c_char = msg_send![obj, UTF8String];
+    if ptr.is_null() {
+        "<nil>".to_string()
+    } else {
+        CStr::from_ptr(ptr).to_string_lossy().into_owned()
     }
 }
 

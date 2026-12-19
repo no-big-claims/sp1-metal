@@ -506,6 +506,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "metal-koalabear-commit"
+version = "0.1.0"
+dependencies = [
+ "metal",
+ "metal-core",
+ "slop-algebra",
+ "slop-challenger",
+ "slop-koala-bear",
+ "slop-symmetric",
+]
+
+[[package]]
+name = "metal-koalabear-dft"
+version = "0.1.0"
+dependencies = [
+ "metal",
+ "metal-core",
+ "p3-dft",
+ "p3-koala-bear",
+ "p3-matrix",
+ "slop-algebra",
+ "slop-koala-bear",
+]
+
+[[package]]
 name = "metal-koalabear-logup"
 version = "0.1.0"
 dependencies = [

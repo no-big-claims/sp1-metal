@@ -5,6 +5,8 @@ members = [
     "crates/sp1-metal",
     "rust/metal-core",
     "rust/metal-bn254-poseidon2",
+    "rust/metal-koalabear-commit",
+    "rust/metal-koalabear-dft",
     "rust/metal-koalabear-logup",
     "rust/metal-koalabear-air",
     "rust/metal-koalabear-poseidon2",

@@ -1,0 +1,19 @@
+# Origin: hashberg-io/sp1-metal v1.0.0 (ff254ad2eaa0e5af113c4432fee69a86a5034ba5),
+# crates/sp1-metal-probes/src/commit.rs (MIT OR Apache-2.0).
+
+[package]
+name = "metal-koalabear-commit"
+version = "0.1.0"
+edition = "2021"
+description = "Single-submission whole-tree Apple Metal KoalaBear Poseidon2 Merkle commitment for SP1 v6"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+metal = "0.29"
+metal-core = { path = "../metal-core" }
+slop-algebra = ">=6.4.0, <=6.5.0"
+slop-koala-bear = ">=6.4.0, <=6.5.0"
+
+[dev-dependencies]
+slop-challenger = ">=6.4.0, <=6.5.0"
+slop-symmetric = ">=6.4.0, <=6.5.0"

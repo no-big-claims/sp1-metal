@@ -8,13 +8,13 @@ license = "MIT OR Apache-2.0"
 [dependencies]
 metal-dispatch-hooks = { path = "../../crates/metal-dispatch-hooks" }
 metal = "0.29"
-slop-koala-bear = "=6.5.0"
+slop-koala-bear = ">=6.4.0, <=6.5.0"
 thiserror = "1"
 
 [dev-dependencies]
 rand = "0.8"
-slop-algebra = "=6.5.0"
-slop-challenger = "=6.5.0"
-slop-symmetric = "=6.5.0"
+slop-algebra = ">=6.4.0, <=6.5.0"
+slop-challenger = ">=6.4.0, <=6.5.0"
+slop-symmetric = ">=6.4.0, <=6.5.0"
 
 [build-dependencies]

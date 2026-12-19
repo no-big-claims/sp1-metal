@@ -24,6 +24,17 @@ class OverlayTests(unittest.TestCase):
             self.assertTrue((spec_dir / item["patch"]).is_file())
             self.assertNotIn("patch_sha256", item)
 
+    def test_sp1_640_spec_loads_and_patches_exist(self):
+        spec, spec_dir = overlay.load_spec("sp1-6.4.0-slop-6.4.0")
+        self.assertEqual(spec["schema"], "sp1-metal.overlay-spec.v1")
+        self.assertEqual(spec["id"], "sp1-6.4.0-slop-6.4.0")
+        self.assertEqual(spec["sp1_version"], "6.4.0")
+        self.assertEqual(spec["slop_version"], "6.4.0")
+        self.assertGreaterEqual(len(spec["patches"]), 3)
+        for item in spec["patches"]:
+            self.assertTrue((spec_dir / item["patch"]).is_file())
+            self.assertNotIn("patch_sha256", item)
+
     def test_unknown_spec_and_traversal_rejected(self):
         for bad in ("../escape", "nonexistent-spec", "UPPERCASE"):
             with self.assertRaises((ValueError, FileNotFoundError)):

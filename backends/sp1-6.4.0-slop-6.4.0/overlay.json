@@ -1,0 +1,32 @@
+{
+  "schema": "sp1-metal.overlay-spec.v1",
+  "id": "sp1-6.4.0-slop-6.4.0",
+  "sp1_version": "6.4.0",
+  "slop_version": "6.4.0",
+  "target": "aarch64-apple-darwin",
+  "kernel_bindings": {
+    "__SP1_METAL_BN254_POSEIDON2_CRATE__": "rust/metal-bn254-poseidon2",
+    "__SP1_METAL_KOALABEAR_POSEIDON2_CRATE__": "rust/metal-koalabear-poseidon2",
+    "__SP1_METAL_DISPATCH_HOOKS_CRATE__": "crates/metal-dispatch-hooks"
+  },
+  "patches": [
+    {
+      "package": "sp1-prover",
+      "version": "6.4.0",
+      "upstream_sha256": "a423e8b3d8a6346ef16103e0175e35fa1ca578daa136c4ebd7051a4c9f25b4e5",
+      "patch": "sp1-prover-6.4.0-wrap-pk-cache.patch"
+    },
+    {
+      "package": "sp1-recursion-gnark-ffi",
+      "version": "6.4.0",
+      "upstream_sha256": "e470a218ab7e27fa039ce550e355855a0bad071b563403c2b87696150c2f218e",
+      "patch": "sp1-recursion-gnark-ffi-6.4.0-native-helper.patch"
+    },
+    {
+      "package": "slop-merkle-tree",
+      "version": "6.4.0",
+      "upstream_sha256": "9afe290c55814c02447b1808ef9f5a8cf9cd685d9cc32d0fa52da570a63fbe59",
+      "patch": "slop-merkle-tree-6.4.0-metal.patch"
+    }
+  ]
+}

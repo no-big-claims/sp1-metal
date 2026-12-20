@@ -1,0 +1,11 @@
+# sp1-prover 6.2.2 requires lru ^0.12.4. This unpublished facade exposes
+# only the cache type from the fixed implementation used by SP1 6.10.
+[package]
+name = "lru"
+version = "0.12.5"
+edition = "2021"
+publish = false
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+patched-lru = { package = "lru", version = "=0.18.5" }

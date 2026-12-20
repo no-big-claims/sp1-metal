@@ -68,7 +68,7 @@ fn run_overlay(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
         print_overlay_help();
         return Ok(());
     }
-    if action != "prepare" {
+    if !matches!(action.as_str(), "prepare" | "verify") {
         return Err(format!("unexpected overlay command: {action}").into());
     }
     let mut repo_root: Option<PathBuf> = None;
@@ -94,11 +94,11 @@ fn run_overlay(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
     }
     let mut command =
         Command::new(env::var_os("SP1_METAL_PYTHON").unwrap_or_else(|| "python3".into()));
-    command.arg(script).arg("prepare").args(&forwarded);
+    command.arg(script).arg(&action).args(&forwarded);
     let output = command.output()?;
     if !output.status.success() {
         return Err(format!(
-            "overlay prepare failed: {}{}",
+            "overlay {action} failed: {}{}",
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         )
@@ -456,7 +456,8 @@ fn print_help() {
     println!("  {cli} gnark-cli build-helper --repo-root <sp1-metal checkout> [--force]");
     println!("  {cli} gnark-cli install-helper --helper <gnark-cli-macos> [--install-root <root>] --force");
     println!("  {cli} gnark-cli install-circuit-artifacts --system groth16 --version v6.1.0");
-    println!("  {cli} overlay prepare --repo-root <sp1-metal checkout> --out <dir> [--emit-receipt] [--json]");
+    println!("  {cli} overlay prepare --repo-root <sp1-metal checkout> --out <dir> [--emit-pins] [--emit-receipt] [--json]");
+    println!("  {cli} overlay verify --repo-root <sp1-metal checkout> --overlay <dir> --manifest-path <Cargo.toml> [--spec <id>] [--locked] [--json]");
     println!("  {cli} --version");
 }
 
@@ -485,7 +486,8 @@ fn print_overlay_help() {
     println!("Materialize the patched SP1/SLOP Metal Cargo overlay");
     println!();
     println!("Usage:");
-    println!("  {cli} overlay prepare --repo-root <sp1-metal checkout> --out <dir> [--spec sp1-6.2.2-slop-6.5.0|sp1-6.4.0-slop-6.4.0] [--cache <crate-archives>] [--offline] [--emit-receipt] [--json]");
+    println!("  {cli} overlay prepare --repo-root <sp1-metal checkout> --out <dir> [--spec sp1-6.2.2-slop-6.5.0|sp1-6.4.0-slop-6.4.0] [--cache <crate-archives>] [--offline] [--emit-pins] [--emit-receipt] [--json]");
+    println!("  {cli} overlay verify --repo-root <sp1-metal checkout> --overlay <dir> --manifest-path <Cargo.toml> [--spec sp1-6.2.2-slop-6.5.0|sp1-6.4.0-slop-6.4.0] [--locked] [--features <list>] [--json]");
 }
 
 fn print_gnark_cli_build_helper_help() {

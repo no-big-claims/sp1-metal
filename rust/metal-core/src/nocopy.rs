@@ -60,7 +60,11 @@ pub fn takeable(ptr: *const u8) -> bool {
 /// completed.
 #[must_use]
 pub unsafe fn read_only(device: &Device, bytes: &[u8]) -> Buffer {
-    if !bytes.is_empty() && takeable(bytes.as_ptr()) {
+    if bytes.is_empty() {
+        stats::record_input(Input::Copied, 0, 0);
+        return device.new_buffer(1, MTLResourceOptions::StorageModeShared);
+    }
+    if takeable(bytes.as_ptr()) {
         stats::record_input(Input::Wrapped, bytes.len(), 0);
         return device.new_buffer_with_bytes_no_copy(
             bytes.as_ptr().cast(),
@@ -76,7 +80,7 @@ pub unsafe fn read_only(device: &Device, bytes: &[u8]) -> Buffer {
     let start = std::time::Instant::now();
     let buffer = device.new_buffer_with_data(
         bytes.as_ptr().cast(),
-        bytes.len().max(1) as u64,
+        bytes.len() as u64,
         MTLResourceOptions::StorageModeShared,
     );
     stats::record_input(
@@ -153,6 +157,20 @@ pub fn thread_queue(device: &metal::Device) -> metal::CommandQueue {
 mod tests {
     use super::*;
     use metal::{ComputePipelineDescriptor, MTLSize};
+
+    #[test]
+    fn empty_slice_does_not_dereference_dangling_pointer() {
+        let Some(device) = Device::system_default() else {
+            return;
+        };
+        let empty: &[u8] = &[];
+        let buf = unsafe { read_only(&device, empty) };
+        assert!(buf.length() >= 1);
+        let (out_buf, aliased) =
+            unsafe { write_into_raw(&device, std::ptr::NonNull::<u8>::dangling().as_ptr(), 0) };
+        assert!(!aliased);
+        assert!(out_buf.length() >= 1);
+    }
 
     /// The claim the module rests on: a page-aligned pointer with a length that
     /// is not a whole number of pages still aliases, and a kernel writing

@@ -11,7 +11,6 @@
     "__SP1_METAL_KOALABEAR_COMMIT_CRATE__": "rust/metal-koalabear-commit",
     "__SP1_METAL_KOALABEAR_DFT_CRATE__": "rust/metal-koalabear-dft",
     "__SP1_METAL_KOALABEAR_GKR_CRATE__": "rust/metal-koalabear-gkr",
-    "__SP1_METAL_KOALABEAR_POSEIDON2_CRATE__": "rust/metal-koalabear-poseidon2",
     "__SP1_METAL_DISPATCH_HOOKS_CRATE__": "crates/metal-dispatch-hooks"
   },
   "patches": [

@@ -1,15 +1,12 @@
 diff --git a/Cargo.toml b/Cargo.toml
 --- a/Cargo.toml
 +++ b/Cargo.toml
-@@ -42,6 +42,12 @@ features = ["serde"]
+@@ -42,6 +42,9 @@ features = ["serde"]
  [dependencies.itertools]
  version = "0.14.0"
  
 +[dependencies.metal-bn254-poseidon2]
 +path = "__SP1_METAL_BN254_POSEIDON2_CRATE__"
-+
-+[dependencies.metal-koalabear-poseidon2]
-+path = "__SP1_METAL_KOALABEAR_POSEIDON2_CRATE__"
 +
  [dependencies.p3-merkle-tree]
  version = "=0.4.3-succinct"
@@ -17,7 +14,7 @@ diff --git a/Cargo.toml b/Cargo.toml
 diff --git a/src/p3sync.rs b/src/p3sync.rs
 --- a/src/p3sync.rs
 +++ b/src/p3sync.rs
-@@ -1,15 +1,20 @@
+@@ -1,15 +1,19 @@
  use std::{
 -    borrow::Borrow, cmp::Reverse, convert::Infallible, mem::ManuallyDrop, ops::Deref, sync::Arc,
 +    any::TypeId, borrow::{Borrow, Cow}, cell::RefCell, cmp::Reverse, convert::Infallible,
@@ -26,7 +23,6 @@ diff --git a/src/p3sync.rs b/src/p3sync.rs
  
  use itertools::Itertools;
 +use metal_bn254_poseidon2::MetalPoseidon2;
-+use metal_koalabear_poseidon2::{Digest8 as MetalKoalaDigest, MetalKoalaBearPoseidon2};
  use p3_merkle_tree::{compress_and_inject, first_digest_layer};
  use serde::{Deserialize, Serialize};
  use slop_algebra::{AbstractField, PackedField, PackedValue};
@@ -39,7 +35,7 @@ diff --git a/src/p3sync.rs b/src/p3sync.rs
  use slop_matrix::{dense::RowMajorMatrix, Matrix};
  use slop_symmetric::{CryptographicHasher, PseudoCompressionFunction};
  use slop_tensor::Tensor;
-@@ -20,8 +25,10 @@ use crate::{ComputeTcsOpenings, MerkleTreeTcsProof, TensorCsProver};
+@@ -20,8 +24,10 @@ use crate::{ComputeTcsOpenings, MerkleTreeTcsProof, TensorCsProver};
  impl<P, PW, GC: IopCtx, const DIGEST_ELEMS: usize> TensorCsProver<GC, CpuBackend>
      for FieldMerkleTreeProver<P, PW, GC, DIGEST_ELEMS>
  where
@@ -52,7 +48,7 @@ diff --git a/src/p3sync.rs b/src/p3sync.rs
      GC::Digest: Into<[PW::Value; DIGEST_ELEMS]> + From<[PW::Value; DIGEST_ELEMS]>,
      GC::Hasher: CryptographicHasher<P::Scalar, [PW::Value; DIGEST_ELEMS]>
          + CryptographicHasher<P::Scalar, GC::Digest>,
-@@ -101,11 +108,19 @@ where
+@@ -101,11 +107,19 @@ where
              .copied()
              .collect_vec();
  
@@ -77,14 +73,12 @@ diff --git a/src/p3sync.rs b/src/p3sync.rs
          loop {
              let prev_layer = digest_layers.last().unwrap().as_slice();
              if prev_layer.len() == 1 {
-@@ -170,6 +185,212 @@ where
+@@ -170,6 +184,112 @@ where
      }
  }
  
 +thread_local! {
 +    static METAL_OUTER_POSEIDON2: RefCell<Option<MetalPoseidon2>> = const { RefCell::new(None) };
-+    static METAL_INNER_POSEIDON2: RefCell<Option<MetalKoalaBearPoseidon2>> =
-+        const { RefCell::new(None) };
 +}
 +
 +fn koalabear_slice_as_raw<S: 'static>(values: &[S]) -> &[u32] {
@@ -98,43 +92,6 @@ diff --git a/src/p3sync.rs b/src/p3sync.rs
 +    // SAFETY: `S` is verified above to be `KoalaBear`, which is a transparent `u32`
 +    // Montgomery representation with identical size and alignment.
 +    unsafe { std::slice::from_raw_parts(values.as_ptr().cast::<u32>(), values.len()) }
-+}
-+
-+fn koalabear_digest_layers_into_target<V: 'static, const DIGEST_ELEMS: usize>(
-+    metal_layers: Vec<Vec<MetalKoalaDigest>>,
-+) -> Vec<Vec<[V; DIGEST_ELEMS]>> {
-+    assert_eq!(
-+        TypeId::of::<V>(),
-+        TypeId::of::<KoalaBear>(),
-+        "koalabear_digest_layers_into_target requires KoalaBear elements",
-+    );
-+    assert_eq!(
-+        DIGEST_ELEMS, 8,
-+        "koalabear_digest_layers_into_target requires 8-element digests",
-+    );
-+    assert_eq!(
-+        std::mem::size_of::<MetalKoalaDigest>(),
-+        std::mem::size_of::<[V; DIGEST_ELEMS]>(),
-+    );
-+    assert_eq!(
-+        std::mem::align_of::<MetalKoalaDigest>(),
-+        std::mem::align_of::<[V; DIGEST_ELEMS]>(),
-+    );
-+    metal_layers
-+        .into_iter()
-+        .map(|layer| {
-+            let mut layer = ManuallyDrop::new(layer);
-+            // SAFETY: `V` is verified above to be `KoalaBear` and `DIGEST_ELEMS == 8`,
-+            // matching `#[repr(C)] MetalKoalaDigest([u32; 8])` in layout, size, and alignment.
-+            unsafe {
-+                Vec::from_raw_parts(
-+                    layer.as_mut_ptr().cast::<[V; DIGEST_ELEMS]>(),
-+                    layer.len(),
-+                    layer.capacity(),
-+                )
-+            }
-+        })
-+        .collect()
 +}
 +
 +fn flatten_koalabear_rows<'a, S: Clone + Send + Sync + 'static>(
@@ -166,12 +123,12 @@ diff --git a/src/p3sync.rs b/src/p3sync.rs
 +    PW: PackedValue + 'static,
 +    PW::Value: 'static,
 +{
-+    if DIGEST_ELEMS == 8
-+        && TypeId::of::<P::Scalar>() == TypeId::of::<KoalaBear>()
-+        && TypeId::of::<PW::Value>() == TypeId::of::<KoalaBear>()
-+    {
-+        return metal_koalabear_digest_layers::<P, PW, DIGEST_ELEMS>(matrices);
-+    }
++    // Inner KoalaBear Merkle trees are proved by `MetalMerkleProver` in
++    // `sp1-hypercube` (using `metal-koalabear-commit`), keeping this
++    // `FieldMerkleTreeProver` KoalaBear path strictly upstream CPU so
++    // `SP1_METAL_MERKLE=check` compares GPU against genuine CPU. Only the
++    // outer BN254 wrap tree (`DIGEST_ELEMS == 1`, `PW::Value == Bn254Fr`) is
++    // intercepted here on Apple Metal.
 +    if DIGEST_ELEMS != 1
 +        || TypeId::of::<P::Scalar>() != TypeId::of::<KoalaBear>()
 +        || TypeId::of::<PW::Value>() != TypeId::of::<Bn254Fr>()
@@ -226,71 +183,10 @@ diff --git a/src/p3sync.rs b/src/p3sync.rs
 +    Some(digest_layers)
 +}
 +
-+fn metal_koalabear_digest_layers<P, PW, const DIGEST_ELEMS: usize>(
-+    matrices: &[&RowMajorMatrix<P::Scalar>],
-+) -> Option<Vec<Vec<[PW::Value; DIGEST_ELEMS]>>>
-+where
-+    P: PackedField + 'static,
-+    P::Scalar: 'static,
-+    PW: PackedValue + 'static,
-+    PW::Value: 'static,
-+{
-+    assert_eq!(
-+        TypeId::of::<P::Scalar>(),
-+        TypeId::of::<KoalaBear>(),
-+        "metal_koalabear_digest_layers requires KoalaBear input scalars",
-+    );
-+    assert_eq!(
-+        TypeId::of::<PW::Value>(),
-+        TypeId::of::<KoalaBear>(),
-+        "metal_koalabear_digest_layers requires KoalaBear digests",
-+    );
-+    assert_eq!(DIGEST_ELEMS, 8, "metal_koalabear_digest_layers requires 8-element digests");
-+
-+    let debug_log = std::env::var("SP1_METAL_DEBUG").as_deref() == Ok("1");
-+    let started = Instant::now();
-+    let (height, width, values) = flatten_koalabear_rows(matrices);
-+    let flattened = started.elapsed();
-+
-+    let (metal_layers, leaves_elapsed, device_name) = METAL_INNER_POSEIDON2.with(|slot| {
-+        let mut guard = slot.borrow_mut();
-+        let gpu = guard.get_or_insert_with(|| {
-+            MetalKoalaBearPoseidon2::new().expect("SP1 Metal inner Merkle initialization failed")
-+        });
-+        let mut first_layer = gpu
-+            .hash_rows_raw(values.as_ref(), height, width)
-+            .expect("SP1 Metal inner Merkle dispatch failed");
-+        first_layer.resize(height.next_power_of_two(), MetalKoalaDigest::default());
-+        let leaves_elapsed = started.elapsed();
-+        let mut layers = vec![first_layer];
-+        while layers.last().unwrap().len() > 1 {
-+            let parents = gpu
-+                .compress_pairs(layers.last().unwrap())
-+                .expect("SP1 Metal inner Merkle compression failed");
-+            layers.push(parents);
-+        }
-+        (layers, leaves_elapsed, gpu.device_name().to_string())
-+    });
-+
-+    let digest_layers = koalabear_digest_layers_into_target::<PW::Value, DIGEST_ELEMS>(metal_layers);
-+    if debug_log {
-+        eprintln!(
-+            "[sp1-metal] inner Merkle tree height={} width={} flatten={:.3}s leaves={:.3}s total={:.3}s device={}",
-+            height,
-+            width,
-+            flattened.as_secs_f64(),
-+            leaves_elapsed.as_secs_f64(),
-+            started.elapsed().as_secs_f64(),
-+            device_name,
-+        );
-+    }
-+    Some(digest_layers)
-+}
-+
  impl<P, PW, GC, const DIGEST_ELEMS: usize> ComputeTcsOpenings<GC, CpuBackend>
      for FieldMerkleTreeProver<P, PW, GC, DIGEST_ELEMS>
  where
-@@ -303,4 +524,25 @@ mod tests {
+@@ -303,4 +423,11 @@ mod tests {
          )
          .unwrap();
      }
@@ -300,19 +196,5 @@ diff --git a/src/p3sync.rs b/src/p3sync.rs
 +    fn flatten_koalabear_rows_rejects_non_koalabear_elements() {
 +        let matrix = RowMajorMatrix::new(vec![1u32, 2, 3, 4], 2);
 +        let _ = flatten_koalabear_rows(&[&matrix]);
-+    }
-+
-+    #[test]
-+    #[should_panic(expected = "koalabear_digest_layers_into_target requires KoalaBear elements")]
-+    fn koalabear_digest_layers_rejects_wrong_element_type() {
-+        let layers = vec![vec![MetalKoalaDigest::default()]];
-+        let _ = koalabear_digest_layers_into_target::<u32, 8>(layers);
-+    }
-+
-+    #[test]
-+    #[should_panic(expected = "koalabear_digest_layers_into_target requires 8-element digests")]
-+    fn koalabear_digest_layers_rejects_wrong_digest_width() {
-+        let layers = vec![vec![MetalKoalaDigest::default()]];
-+        let _ = koalabear_digest_layers_into_target::<KoalaBear, 4>(layers);
 +    }
  }

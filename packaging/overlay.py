@@ -109,6 +109,112 @@ def extract_crate(archive: Path, destination: Path, prefix: str) -> None:
         tar.extractall(destination, filter="data")
 
 
+def render_cargo_pins(spec: dict) -> str:
+    lines = [
+        "# Exact Cargo [dependencies] pins required so Cargo resolves patched",
+        "# crates to the local overlay instead of newer crates.io releases.",
+        f'sp1-sdk = "={spec["sp1_version"]}"',
+    ]
+    for entry in spec["patches"]:
+        name = entry["package"]
+        version = entry["version"]
+        lines.append(f'{name} = {{ version = "={version}", default-features = false }}')
+    return "\n".join(lines) + "\n"
+
+
+def verify_resolution(
+    manifest_path: Path,
+    overlay_root: Path,
+    *,
+    spec_id: str = DEFAULT_SPEC,
+    locked: bool = False,
+    features: str | None = None,
+) -> dict:
+    spec, _ = load_spec(spec_id)
+    manifest = Path(manifest_path).resolve()
+    if not manifest.is_file():
+        raise ValueError(f"Cargo manifest not found: {manifest}")
+    overlay_dir = Path(overlay_root).resolve()
+    if not overlay_dir.is_dir():
+        raise ValueError(f"overlay directory not found: {overlay_dir}")
+
+    cmd = [
+        "cargo",
+        "metadata",
+        "--format-version",
+        "1",
+        "--manifest-path",
+        str(manifest),
+    ]
+    if locked:
+        cmd.append("--locked")
+    if features:
+        cmd.extend(["--features", features])
+    result = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    if result.returncode != 0:
+        raise ValueError(
+            f"cargo metadata failed for {manifest}:\n{result.stdout}{result.stderr}"
+        )
+    metadata = json.loads(result.stdout)
+    by_name: dict[str, list[dict]] = {}
+    for pkg in metadata.get("packages", []):
+        by_name.setdefault(pkg["name"], []).append(pkg)
+
+    problems: list[str] = []
+    verified_crates: dict[str, dict[str, str]] = {}
+    for entry in spec["patches"]:
+        name = entry["package"]
+        version = entry["version"]
+        expected = (overlay_dir / f"{name}-{version}" / "Cargo.toml").resolve()
+        resolved = by_name.get(name, [])
+        if not resolved:
+            problems.append(
+                f"  - {name} {version}: missing from Cargo dependency graph"
+            )
+            continue
+        matched = False
+        for pkg in resolved:
+            pkg_manifest = Path(pkg["manifest_path"]).resolve()
+            if (
+                pkg.get("source") is None
+                and pkg.get("version") == version
+                and pkg_manifest == expected
+            ):
+                matched = True
+            else:
+                problems.append(
+                    f"  - {name}: resolved to version {pkg.get('version')} "
+                    f"(source={pkg.get('source')!r}, manifest={pkg_manifest}) "
+                    f"instead of overlay {expected}"
+                )
+        if not matched and not any(f"  - {name}:" in p for p in problems):
+            problems.append(
+                f"  - {name} {version}: did not resolve to overlay {expected}"
+            )
+        elif matched and len(resolved) == 1:
+            verified_crates[name] = {
+                "version": version,
+                "manifest_path": str(expected),
+            }
+
+    if problems:
+        raise ValueError(
+            "overlay resolution verification failed; patched crates bypassed the overlay:\n"
+            + "\n".join(problems)
+            + "\n\nAdd these exact pins under [dependencies] in your Cargo.toml:\n"
+            + render_cargo_pins(spec)
+        )
+
+    return {
+        "schema": "sp1-metal.overlay-verification.v1",
+        "spec": spec["id"],
+        "manifest_path": str(manifest),
+        "overlay_root": str(overlay_dir),
+        "verified": True,
+        "patched_crates": verified_crates,
+    }
+
+
 def prepare(
     output: Path,
     *,
@@ -220,11 +326,13 @@ def prepare(
             f"{name} = {{ path = {json.dumps(str(output / f'{name}-{version}'))} }}"
         )
     cargo_patches = "\n".join(lines) + "\n"
+    cargo_pins = render_cargo_pins(spec)
     response = {
         "schema": "sp1-metal.prepared-overlay.v2",
         "spec": spec["id"],
         "spec_sha256": spec_sha256,
         "overlay_root": str(output),
+        "cargo_pins": cargo_pins,
         "cargo_patches": cargo_patches,
     }
     if emit_receipt:
@@ -247,20 +355,57 @@ def main():
         action="store_true",
         help="Write an overlay.json build receipt inside the prepared overlay directory",
     )
-    prep.add_argument("--json", action="store_true")
-    args = parser.parse_args()
-    offline = args.offline or os.environ.get("CARGO_NET_OFFLINE", "").lower() == "true"
-    prepared = prepare(
-        args.out,
-        spec_id=args.spec,
-        cache=args.cache.resolve(),
-        offline=offline,
-        emit_receipt=args.emit_receipt,
+    prep.add_argument(
+        "--emit-pins",
+        action="store_true",
+        help="Also print exact [dependencies] version pins required for Cargo to select the overlay",
     )
-    if args.json:
-        print(json.dumps(prepared, indent=2))
-    else:
-        print(prepared["cargo_patches"], end="")
+    prep.add_argument("--json", action="store_true")
+
+    ver = sub.add_parser(
+        "verify",
+        help="Verify via cargo metadata that every patched crate resolves to the overlay",
+    )
+    ver.add_argument("--spec", default=DEFAULT_SPEC)
+    ver.add_argument("--overlay", type=Path, required=True)
+    ver.add_argument("--manifest-path", type=Path, required=True)
+    ver.add_argument("--locked", action="store_true")
+    ver.add_argument("--features", default=None)
+    ver.add_argument("--json", action="store_true")
+
+    args = parser.parse_args()
+    if args.command == "prepare":
+        offline = (
+            args.offline or os.environ.get("CARGO_NET_OFFLINE", "").lower() == "true"
+        )
+        prepared = prepare(
+            args.out,
+            spec_id=args.spec,
+            cache=args.cache.resolve(),
+            offline=offline,
+            emit_receipt=args.emit_receipt,
+        )
+        if args.json:
+            print(json.dumps(prepared, indent=2))
+        else:
+            if args.emit_pins:
+                print(prepared["cargo_pins"], end="")
+            print(prepared["cargo_patches"], end="")
+    elif args.command == "verify":
+        report = verify_resolution(
+            args.manifest_path,
+            args.overlay,
+            spec_id=args.spec,
+            locked=args.locked,
+            features=args.features,
+        )
+        if args.json:
+            print(json.dumps(report, indent=2))
+        else:
+            print(
+                f"Verified {len(report['patched_crates'])} patched crates for "
+                f"{report['spec']} against {report['overlay_root']}"
+            )
 
 
 if __name__ == "__main__":

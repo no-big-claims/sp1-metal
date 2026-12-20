@@ -47,13 +47,14 @@ cargo test --locked --release -p sp1-metal --test sha_preimage_fixture \
   sha_preimage_fixture_proves_real_groth16_with_all_five_metal_hooks -- --ignored --nocapture
 ```
 
-To use the Metal overlay in your own SP1 6.2.2 Cargo workspace, generate the patched crates and append the printed `[patch.crates-io]` snippet to your workspace `Cargo.toml`:
+To use the Metal overlay in your own SP1 Cargo workspace, generate the patched crates with `--emit-pins`, add the exact `=` dependency pins under `[dependencies]` (required because upstream `sp1-sdk` / `sp1-prover` declare caret requirements that otherwise resolve newer registry versions and bypass `[patch.crates-io]`), append the printed `[patch.crates-io]` block to your workspace `Cargo.toml`, and verify resolution with `sp1-metal overlay verify`:
 
 ```sh
-sp1-metal overlay prepare --repo-root "$PWD" --out "$PWD/target/sp1-metal-overlay"
+sp1-metal overlay prepare --repo-root "$PWD" --spec sp1-6.4.0-slop-6.4.0 --out "$PWD/target/sp1-metal-overlay" --emit-pins
+sp1-metal overlay verify --repo-root "$PWD" --spec sp1-6.4.0-slop-6.4.0 --overlay "$PWD/target/sp1-metal-overlay" --manifest-path /path/to/Cargo.toml
 ```
 
-Then build normally with `cargo build --release` and enable the Metal stages at runtime (`SP1_METAL_INNER_MERKLE=1`, `SP1_METAL_OUTER_MERKLE=1`, `SP1_METAL_LOGUP_GKR=1`, `SP1_METAL_AIR_ZEROCHECK=1`).
+Then build normally with `cargo build --release`. The `sp1-6.4.0-slop-6.4.0` overlay runs all six Metal stages unconditionally (no `SP1_METAL_*` toggles needed); the default `sp1-6.2.2-slop-6.5.0` overlay uses `SP1_METAL_INNER_MERKLE=1`, `SP1_METAL_OUTER_MERKLE=1`, `SP1_METAL_LOGUP_GKR=1`, `SP1_METAL_AIR_ZEROCHECK=1`.
 
 ## Benchmarks
 

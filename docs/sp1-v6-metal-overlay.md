@@ -50,18 +50,39 @@ semantics:
 sp1-metal overlay prepare \
   --repo-root /path/to/sp1-metal \
   --spec sp1-6.4.0-slop-6.4.0 \
-  --out /absolute/path/to/overlay
+  --out /absolute/path/to/overlay \
+  --emit-pins
 ```
 
 Omit `--spec` (or pass `--spec sp1-6.2.2-slop-6.5.0`) for the default SP1 6.2.2
-overlay. Or run `python3 packaging/overlay.py prepare --spec <id> --out /absolute/path/to/overlay`
+overlay. Or run `python3 packaging/overlay.py prepare --spec <id> --out /absolute/path/to/overlay --emit-pins`
 directly.
 
 `overlay.py` verifies the exact SHA-256 digests of the pinned upstream crates.io
 archives (`backends/<spec>/overlay.json`), extracts them safely, applies every
-patch with zero fuzz, binds the local Metal kernel crates, and prints a
-`[patch.crates-io]` block. Append that block to your workspace `Cargo.toml` and
-build with plain `cargo build --release` or `cargo test`.
+patch with zero fuzz, binds the local Metal kernel crates, and prints the
+`[patch.crates-io]` block (and with `--emit-pins` or `--json`'s `cargo_pins`,
+the exact `=version` `[dependencies]` pins).
+
+> **Important (Cargo SemVer resolution):** Upstream `sp1-sdk` and `sp1-prover`
+> declare caret (`^6.4.0` / `^6.5.0`) dependencies on `sp1-hypercube` and
+> `slop-*`. When newer compatible versions (e.g., `6.5.0`–`6.10.0`) exist on
+> crates.io, `[patch.crates-io]` alone does **not** force Cargo to choose the
+> local `6.4.0` overlay crates. Standalone workspaces must include the exact
+> `=version` pins from `--emit-pins` (or `cargo_pins` in `--json`) under
+> `[dependencies]` (or lock to a verified `Cargo.lock`), and check resolution
+> with:
+>
+> ```sh
+> sp1-metal overlay verify \
+>   --repo-root /path/to/sp1-metal \
+>   --spec sp1-6.4.0-slop-6.4.0 \
+>   --overlay /absolute/path/to/overlay \
+>   --manifest-path /path/to/Cargo.toml
+> ```
+>
+> `overlay verify` inspects `cargo metadata` and fails closed if any patched
+> crate resolved to crates.io instead of the local overlay.
 
 Pass `--emit-receipt` to also hash the generated overlay tree and write an
 `overlay.json` build receipt (`sp1-metal.overlay.v3`) recording the upstream

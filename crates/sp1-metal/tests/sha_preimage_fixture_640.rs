@@ -83,7 +83,7 @@ fn run_checked(cmd: &mut Command, label: &str) -> std::process::Output {
     output
 }
 
-fn prepare_640_overlay(cli: &str, repo: &Path, overlay_dir: &Path, path: &str) -> String {
+fn prepare_640_overlay(cli: &str, repo: &Path, overlay_dir: &Path, path: &str) -> (String, String) {
     let mut prepare_cmd = Command::new(cli);
     prepare_cmd
         .args([
@@ -106,19 +106,30 @@ fn prepare_640_overlay(cli: &str, repo: &Path, overlay_dir: &Path, path: &str) -
     let prepared_out = run_checked(&mut prepare_cmd, "sp1-metal overlay prepare 6.4.0");
     let prepared: serde_json::Value =
         serde_json::from_slice(&prepared_out.stdout).expect("prepared JSON");
-    prepared["cargo_patches"]
-        .as_str()
-        .expect("cargo_patches string")
-        .to_string()
+    (
+        prepared["cargo_pins"]
+            .as_str()
+            .expect("cargo_pins string")
+            .to_string(),
+        prepared["cargo_patches"]
+            .as_str()
+            .expect("cargo_patches string")
+            .to_string(),
+    )
 }
 
 /// Regression test for GPU execution evidence integrity in the 6.4.0 overlay:
 /// - Small GKR folds below the GPU cutoff must emit zero `logup` hooks.
 /// - Real GPU GKR folds above the cutoff must emit `logup` hooks and match CPU.
+/// - Singleton 64-entry GKR circuit layers must dispatch on Metal (`logup`) and match CPU.
 /// - Standalone DFT must emit `dft` and zero `inner-merkle` hooks.
 /// - Standalone inner Merkle commit must emit `inner-merkle` and zero `dft` hooks.
+/// - `slop-merkle-tree::Poseidon2KoalaBear16Prover` must stay genuine CPU (zero Metal hooks)
+///   so `SP1_METAL_MERKLE=check` compares `MetalMerkleProver` GPU output against real CPU.
 /// - Raising `SP1_METAL_MIN_ENTRIES` / `SP1_METAL_MIN_LAYER` via env must not
 ///   offload mandatory above-cutoff GPU work to CPU.
+/// - `sp1-metal overlay verify` must reject unpinned `sp1-sdk = "6.4.0"` manifests
+///   that bypass the overlay onto registry 6.5.0+ and accept pinned manifests.
 #[test]
 #[ignore = "requires Apple Silicon Metal GPU and cached SP1 6.4.0 crates; run with --ignored"]
 fn sp1_640_gpu_evidence_regression_prevents_false_hooks() {
@@ -137,7 +148,89 @@ fn sp1_640_gpu_evidence_regression_prevents_false_hooks() {
         std::env::var("PATH").unwrap_or_default()
     );
 
-    let cargo_patches = prepare_640_overlay(cli, &repo, &overlay_dir, &path);
+    let (cargo_pins, cargo_patches) = prepare_640_overlay(cli, &repo, &overlay_dir, &path);
+
+    // Verify standalone Cargo patch resolution enforcement:
+    // 1) A minimal `sp1-sdk = "6.4.0"` consumer without exact pins resolves patched
+    //    crates to newer registry versions, which `overlay verify` must reject.
+    let unpinned_dir = run_root.join("minimal-unpinned");
+    fs::create_dir_all(unpinned_dir.join("src")).expect("create unpinned src");
+    fs::write(unpinned_dir.join("src/main.rs"), "fn main() {}\n").expect("write unpinned main");
+    fs::write(
+        unpinned_dir.join("Cargo.toml"),
+        format!(
+            "[workspace]\n\n[package]\nname = \"minimal-unpinned\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nsp1-sdk = \"6.4.0\"\n{cargo_patches}"
+        ),
+    )
+    .expect("write unpinned Cargo.toml");
+    let unpinned_verify = Command::new(cli)
+        .args([
+            "overlay",
+            "verify",
+            "--repo-root",
+            repo.to_str().unwrap(),
+            "--spec",
+            OVERLAY_SPEC,
+            "--overlay",
+            overlay_dir.to_str().unwrap(),
+            "--manifest-path",
+            unpinned_dir.join("Cargo.toml").to_str().unwrap(),
+        ])
+        .env("SP1_METAL_PYTHON", python_bin())
+        .env("PATH", &path)
+        .output()
+        .expect("run overlay verify on unpinned manifest");
+    assert!(
+        !unpinned_verify.status.success(),
+        "overlay verify must reject unpinned sp1-sdk = \"6.4.0\" that bypasses the overlay"
+    );
+    let unpinned_err = String::from_utf8_lossy(&unpinned_verify.stderr);
+    assert!(
+        unpinned_err.contains("patched crates bypassed the overlay"),
+        "expected overlay bypass diagnostic, got:\n{unpinned_err}"
+    );
+
+    // 2) Adding the emitted `cargo_pins` forces all 8 patched crates onto the overlay.
+    let pinned_dir = run_root.join("minimal-pinned");
+    fs::create_dir_all(pinned_dir.join("src")).expect("create pinned src");
+    fs::write(pinned_dir.join("src/main.rs"), "fn main() {}\n").expect("write pinned main");
+    fs::write(
+        pinned_dir.join("Cargo.toml"),
+        format!(
+            "[workspace]\n\n[package]\nname = \"minimal-pinned\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\n{cargo_pins}{cargo_patches}"
+        ),
+    )
+    .expect("write pinned Cargo.toml");
+    let pinned_out = run_checked(
+        Command::new(cli)
+            .args([
+                "overlay",
+                "verify",
+                "--repo-root",
+                repo.to_str().unwrap(),
+                "--spec",
+                OVERLAY_SPEC,
+                "--overlay",
+                overlay_dir.to_str().unwrap(),
+                "--manifest-path",
+                pinned_dir.join("Cargo.toml").to_str().unwrap(),
+                "--json",
+            ])
+            .env("SP1_METAL_PYTHON", python_bin())
+            .env("PATH", &path),
+        "overlay verify on minimal pinned consumer",
+    );
+    let pinned_report: serde_json::Value =
+        serde_json::from_slice(&pinned_out.stdout).expect("parse overlay verify JSON");
+    assert_eq!(pinned_report["verified"], true);
+    assert_eq!(
+        pinned_report["patched_crates"]
+            .as_object()
+            .expect("patched_crates object")
+            .len(),
+        8
+    );
+
     let hooks_crate = fs::canonicalize(overlay_dir.join("backend/crates/metal-dispatch-hooks"))
         .expect("canonicalize metal-dispatch-hooks");
     let dft_crate = fs::canonicalize(overlay_dir.join("backend/rust/metal-koalabear-dft"))
@@ -165,7 +258,12 @@ metal-koalabear-dft = {{ path = {dft} }}
 metal-koalabear-commit = {{ path = {commit} }}
 slop-algebra = {{ version = "=6.4.0", default-features = false }}
 slop-alloc = {{ version = "=6.4.0", default-features = false }}
+slop-challenger = {{ version = "=6.4.0", default-features = false }}
+slop-commit = {{ version = "=6.4.0", default-features = false }}
+slop-koala-bear = {{ version = "=6.4.0", default-features = false }}
+slop-merkle-tree = {{ version = "=6.4.0", default-features = false }}
 slop-multilinear = {{ version = "=6.4.0", default-features = false }}
+slop-tensor = {{ version = "=6.4.0", default-features = false }}
 sp1-hypercube = {{ version = "=6.4.0", default-features = false }}
 
 [patch.crates-io.lru]
@@ -180,12 +278,20 @@ path = "lru-compat"
     fs::write(probe_dir.join("Cargo.toml"), probe_toml).expect("write probe Cargo.toml");
 
     let probe_rs = r#"use slop_algebra::AbstractField;
-use slop_alloc::Buffer;
-use slop_multilinear::{Mle, PaddedMle};
+use slop_alloc::{Buffer, CpuBackend};
+use slop_challenger::IopCtx;
+use slop_commit::Message;
+use slop_koala_bear::KoalaBearDegree4Duplex;
+use slop_merkle_tree::{MerkleTreeTcs, Poseidon2KoalaBear16Prover, TensorCsProver};
+use slop_multilinear::{Mle, PaddedMle, Padding, Point};
+use slop_tensor::Tensor;
 use sp1_hypercube::{
+    cpu_round_evals,
     metal::{BaseField, MetalRoundOps, EF},
-    LogupRoundOps,
+    prover::MetalMerkleProver,
+    LogUpGkrCpuLayer, LogupRoundOps, LogupRoundPolynomial, PolynomialLayer,
 };
+use std::marker::PhantomData;
 use std::sync::{Arc, Mutex};
 
 fn main() {
@@ -251,7 +357,69 @@ fn main() {
         "GPU GKR fold disagreed with CPU"
     );
 
-    // 3. Negative + positive control: standalone DFT must emit `dft` and ZERO `inner-merkle`.
+    // 3. Singleton 64-entry GKR round must dispatch on Metal (not fall back to CPU).
+    let s_rows = 16usize;
+    let s_width = 4usize;
+    let mk_base = |seed: usize| {
+        let vals: Vec<BaseField> = (0..s_rows * s_width)
+            .map(|i| BaseField::from_canonical_usize(((i + seed) % 23) + 1))
+            .collect();
+        PaddedMle::padded_with_zeros(
+            Arc::new(Mle::new(Tensor::from(vals).reshape([s_rows, s_width]))),
+            4,
+        )
+    };
+    let mk_ext = |seed: usize| {
+        let vals: Vec<EF> = (0..s_rows * s_width)
+            .map(|i| EF::from_canonical_usize(((i + seed) % 29) + 2))
+            .collect();
+        PaddedMle::padded(
+            Arc::new(Mle::new(Tensor::from(vals).reshape([s_rows, s_width]))),
+            4,
+            Padding::Constant((EF::one(), s_width, CpuBackend)),
+        )
+    };
+    let eq_row = Arc::new(Mle::from_buffer(Buffer::from(
+        (0..s_rows)
+            .map(|i| EF::from_canonical_usize(i + 3))
+            .collect::<Vec<_>>(),
+    )));
+    let eq_interaction = Arc::new(Mle::from_buffer(Buffer::from(
+        (0..s_width)
+            .map(|i| EF::from_canonical_usize(i + 11))
+            .collect::<Vec<_>>(),
+    )));
+    let singleton_poly = LogupRoundPolynomial::<BaseField, EF, MetalRoundOps> {
+        layer: PolynomialLayer::CircuitLayer(LogUpGkrCpuLayer {
+            numerator_0: vec![mk_base(1)],
+            denominator_0: vec![mk_ext(3)],
+            numerator_1: vec![mk_base(5)],
+            denominator_1: vec![mk_ext(7)],
+            num_row_variables: 4,
+            num_interaction_variables: 2,
+        }),
+        eq_row,
+        eq_interaction,
+        eq_adjustment: EF::one(),
+        padding_adjustment: EF::one(),
+        lambda: EF::from_canonical_u32(13),
+        point: Point::from(vec![EF::from_canonical_u32(7); 6]),
+        ops: PhantomData,
+    };
+    let expected_evals = cpu_round_evals(&singleton_poly);
+    let _ = take();
+    let gpu_evals = <MetalRoundOps as LogupRoundOps<BaseField, EF>>::round_evals(&singleton_poly);
+    let got = take();
+    assert!(
+        got.iter().any(|s| s == "logup"),
+        "singleton 64-entry GKR round must dispatch on Metal, got {got:?}"
+    );
+    assert_eq!(
+        gpu_evals, expected_evals,
+        "singleton 64-entry Metal GKR round disagreed with CPU"
+    );
+
+    // 4. Negative + positive control: standalone DFT must emit `dft` and ZERO `inner-merkle`.
     let src = vec![BaseField::one(); 256 * 128];
     let mut dst = Vec::<BaseField>::with_capacity(256 * 128 * 4);
     let ran = unsafe {
@@ -276,7 +444,7 @@ fn main() {
         "standalone DFT must never emit inner-merkle, got {got:?}"
     );
 
-    // 4. Positive control: real Merkle tree must emit `inner-merkle` and ZERO `dft`.
+    // 5. Positive control: real Merkle tree must emit `inner-merkle` and ZERO `dft`.
     let words = vec![1u32; 64 * 8];
     let layers = metal_koalabear_commit::digest_layers(&[(&words, 8)], 64);
     assert!(layers.is_some());
@@ -289,6 +457,39 @@ fn main() {
         !got.iter().any(|s| s == "dft"),
         "Merkle commit must never emit dft, got {got:?}"
     );
+
+    // 6. True GPU-vs-CPU Merkle parity check:
+    // `Poseidon2KoalaBear16Prover` (used as `MetalMerkleProver`'s CPU reference) must
+    // execute purely on CPU (emitting ZERO Metal hooks), while `MetalMerkleProver`
+    // executes on Metal (`inner-merkle`) and matches the CPU commitment bit-for-bit.
+    let (hasher, compressor) = KoalaBearDegree4Duplex::default_hasher_and_compressor();
+    let cpu_prover = Poseidon2KoalaBear16Prover::new(MerkleTreeTcs { hasher, compressor });
+    let tensor_vals: Vec<BaseField> = (0..64 * 16)
+        .map(|i| BaseField::from_canonical_usize((i * 17 + 3) % 997))
+        .collect();
+    let tensor = Arc::new(Tensor::from(tensor_vals).reshape([64, 16]));
+    let msg: Message<Arc<Tensor<BaseField, CpuBackend>>> = Message::from(vec![tensor]);
+
+    let (cpu_commitment, _) = cpu_prover.commit_tensors(msg.clone()).unwrap();
+    let cpu_hooks = take();
+    assert!(
+        cpu_hooks.is_empty(),
+        "Poseidon2KoalaBear16Prover reference must run on CPU with zero Metal hooks, got {cpu_hooks:?}"
+    );
+
+    let metal_prover = MetalMerkleProver::default();
+    let (gpu_commitment, _) = metal_prover.commit_tensors(msg).unwrap();
+    let gpu_hooks = take();
+    assert_eq!(
+        gpu_hooks,
+        vec!["inner-merkle".to_string()],
+        "MetalMerkleProver must emit exactly one inner-merkle hook (even under SP1_METAL_MERKLE=check), got {gpu_hooks:?}"
+    );
+    assert_eq!(
+        gpu_commitment, cpu_commitment,
+        "MetalMerkleProver commitment disagreed with genuine CPU Poseidon2KoalaBear16Prover"
+    );
+
     metal_dispatch_hooks::set_dispatch_observer(None);
 }
 "#;
@@ -313,7 +514,10 @@ fn main() {
         Command::new(&probe_bin)
             .env_remove("SP1_METAL_MIN_ENTRIES")
             .env_remove("SP1_METAL_MIN_LAYER")
-            .env_remove("SP1_METAL_AIR_MIN_PAIRS"),
+            .env_remove("SP1_METAL_AIR_MIN_PAIRS")
+            .env_remove("SP1_METAL_MERKLE")
+            .env_remove("SP1_METAL_GKR_ROUND")
+            .env_remove("SP1_METAL_BATCH"),
         "run 6.4.0 GPU evidence probe (default env)",
     );
 
@@ -322,8 +526,20 @@ fn main() {
         Command::new(&probe_bin)
             .env("SP1_METAL_MIN_ENTRIES", "999999999")
             .env("SP1_METAL_MIN_LAYER", "999999999")
-            .env("SP1_METAL_AIR_MIN_PAIRS", "999999999"),
+            .env("SP1_METAL_AIR_MIN_PAIRS", "999999999")
+            .env_remove("SP1_METAL_MERKLE")
+            .env_remove("SP1_METAL_GKR_ROUND")
+            .env_remove("SP1_METAL_BATCH"),
         "run 6.4.0 GPU evidence probe (clamped env override)",
+    );
+
+    // Parity check mode: verifies GPU-vs-genuine-CPU Merkle and GKR batch/round checks.
+    run_checked(
+        Command::new(&probe_bin)
+            .env("SP1_METAL_MERKLE", "check")
+            .env("SP1_METAL_GKR_ROUND", "check")
+            .env("SP1_METAL_BATCH", "check"),
+        "run 6.4.0 GPU evidence probe (true GPU-vs-CPU parity mode)",
     );
 }
 
@@ -434,7 +650,7 @@ fn sha_preimage_fixture_640_proves_real_groth16_with_all_six_metal_hooks() {
 
     // 3. Prepare the 6.4.0 Metal overlay and build with plain Cargo.
     copy_dir_filtered(&repo.join("tests/conformance-6.4.0/script"), &metal_script);
-    let cargo_patches = prepare_640_overlay(cli, &repo, &overlay_dir, &path);
+    let (_cargo_pins, cargo_patches) = prepare_640_overlay(cli, &repo, &overlay_dir, &path);
 
     let metal_manifest = metal_script.join("Cargo.toml");
     let mut manifest_text = fs::read_to_string(&metal_manifest).expect("read metal Cargo.toml");
@@ -485,6 +701,28 @@ fn sha_preimage_fixture_640_proves_real_groth16_with_all_six_metal_hooks() {
         hooks_manifests,
         vec![expected_hooks_manifest],
         "conformance host and patched prover must share one metal-dispatch-hooks crate instance"
+    );
+
+    run_checked(
+        Command::new(cli)
+            .args([
+                "overlay",
+                "verify",
+                "--repo-root",
+                repo.to_str().unwrap(),
+                "--spec",
+                OVERLAY_SPEC,
+                "--overlay",
+                overlay_dir.to_str().unwrap(),
+                "--manifest-path",
+                metal_manifest.to_str().unwrap(),
+                "--locked",
+                "--features",
+                "observe-metal",
+            ])
+            .env("SP1_METAL_PYTHON", python_bin())
+            .env("PATH", &path),
+        "verify all 8 patched crates resolve to 6.4.0 overlay",
     );
 
     run_checked(

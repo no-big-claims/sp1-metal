@@ -889,7 +889,7 @@ diff --git a/src/logup_gkr/metal.rs b/src/logup_gkr/metal.rs
 new file mode 100644
 --- /dev/null
 +++ b/src/logup_gkr/metal.rs
-@@ -0,0 +1,2157 @@
+@@ -0,0 +1,2171 @@
 +// SPDX-License-Identifier: MIT OR Apache-2.0
 +// Origin: hashberg-io/sp1-metal v1.0.0 (ff254ad2eaa0e5af113c4432fee69a86a5034ba5),
 +// crates/vendor/sp1-hypercube/src/logup_gkr/metal.rs — hardened by No Big Claims
@@ -1167,6 +1167,15 @@ new file mode 100644
 +    })
 +}
 +
++/// Returns a staging buffer from the thread-local arena, or allocates a fresh
++/// shared buffer when all `ARENA_SLOTS` are already in flight so batching
++/// never falls back to the CPU on arena exhaustion.
++fn arena_or_alloc(device: &Device, len: usize) -> Buffer {
++    let size = len.max(1);
++    arena_take(size)
++        .unwrap_or_else(|| device.new_buffer(size as u64, MTLResourceOptions::StorageModeShared))
++}
++
 +/// Binds a small slice inline, or through a buffer if it is too large.
 +fn bind_small(enc: &metal::ComputeCommandEncoderRef, index: u64, bytes: &[u8]) -> Option<Buffer> {
 +    if bytes.len() <= SET_BYTES_LIMIT && !bytes.is_empty() {
@@ -1216,6 +1225,11 @@ new file mode 100644
 +}
 +
 +fn upload_inner(device: &Device, bytes: &[u8], aligned: bool) -> Buffer {
++    if bytes.is_empty() {
++        // Never pass a dangling empty-slice pointer to `new_buffer_with_data`
++        // with a non-zero length; allocate a minimal shared buffer instead.
++        return device.new_buffer(1, MTLResourceOptions::StorageModeShared);
++    }
 +    if upload_fresh() {
 +        // Neither lent nor staged: a buffer of its own, with its own copy of
 +        // the data. Slow, and the only upload that shares nothing with any
@@ -1223,11 +1237,11 @@ new file mode 100644
 +        // corrupting memory and the question is whose.
 +        return device.new_buffer_with_data(
 +            bytes.as_ptr().cast(),
-+            bytes.len().max(1) as u64,
++            bytes.len() as u64,
 +            MTLResourceOptions::StorageModeShared,
 +        );
 +    }
-+    if aligned && upload_lend() && !bytes.is_empty() {
++    if aligned && upload_lend() {
 +        // SAFETY: the buffer borrows `bytes` for the lifetime of the dispatch,
 +        // which is awaited before this function's caller returns.
 +        #[allow(unused_unsafe)]
@@ -1239,7 +1253,7 @@ new file mode 100644
 +                None,
 +            )
 +        }
-+    } else if let Some(buf) = arena_take(bytes.len().max(1)) {
++    } else if let Some(buf) = arena_take(bytes.len()) {
 +        // SAFETY: the buffer was made with at least this many bytes, and shared
 +        // storage means the pointer is host-writable.
 +        unsafe {
@@ -1253,7 +1267,7 @@ new file mode 100644
 +    } else {
 +        device.new_buffer_with_data(
 +            bytes.as_ptr().cast(),
-+            bytes.len().max(1) as u64,
++            bytes.len() as u64,
 +            MTLResourceOptions::StorageModeShared,
 +        )
 +    }
@@ -2957,16 +2971,16 @@ new file mode 100644
 +        return None;
 +    }
 +    let total_cells: usize = small.iter().map(|c| c.n_pairs * c.width).sum();
-+    if small.len() < 2 || total_cells * 2 < min_layer_entries() {
++    if small.is_empty() || total_cells * 2 < min_layer_entries() {
 +        return None;
 +    }
 +    let total_len: usize = small.iter().map(|c| c.len).sum();
 +    let num_size = if base { 4 } else { 16 };
 +
-+    let b_n0 = arena_take(total_len * num_size)?;
-+    let b_n1 = arena_take(total_len * num_size)?;
-+    let b_d0 = arena_take(total_len * 16)?;
-+    let b_d1 = arena_take(total_len * 16)?;
++    let b_n0 = arena_or_alloc(&ctx.device, total_len * num_size);
++    let b_n1 = arena_or_alloc(&ctx.device, total_len * num_size);
++    let b_d0 = arena_or_alloc(&ctx.device, total_len * 16);
++    let b_d1 = arena_or_alloc(&ctx.device, total_len * 16);
 +
 +    let mut descs = Vec::with_capacity(small.len());
 +    let (mut cells, mut off) = (0usize, 0usize);
@@ -3006,7 +3020,7 @@ new file mode 100644
 +    // reading a local that no longer exists. The two eq arrays are the
 +    // caller's and outlive the dispatch, so those can be taken where they lie.
 +    let desc_bytes = as_words(&descs);
-+    let b_desc = arena_take(desc_bytes.len())?;
++    let b_desc = arena_or_alloc(&ctx.device, desc_bytes.len());
 +    // SAFETY: the staging buffer was made with at least this many bytes, and
 +    // shared storage is host-writable.
 +    unsafe {

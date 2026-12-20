@@ -7,6 +7,7 @@
   "kernel_bindings": {
     "__SP1_METAL_CORE_CRATE__": "rust/metal-core",
     "__SP1_METAL_BN254_POSEIDON2_CRATE__": "rust/metal-bn254-poseidon2",
+    "__SP1_METAL_KOALABEAR_AIR_DAG_CRATE__": "rust/metal-koalabear-air-dag",
     "__SP1_METAL_KOALABEAR_COMMIT_CRATE__": "rust/metal-koalabear-commit",
     "__SP1_METAL_KOALABEAR_DFT_CRATE__": "rust/metal-koalabear-dft",
     "__SP1_METAL_KOALABEAR_GKR_CRATE__": "rust/metal-koalabear-gkr",
@@ -49,6 +50,12 @@
       "version": "6.4.0",
       "upstream_sha256": "a9322a50315808f06a40271123e6e587750fa2e17715a110b067575afd22ccbb",
       "patch": "slop-basefold-prover-6.4.0-metal.patch"
+    },
+    {
+      "package": "p3-uni-stark",
+      "version": "0.4.3-succinct",
+      "upstream_sha256": "fc3dfdeba14d8db621c4e52dd63973384ff35f353fd750154ff88397f4ea5adf",
+      "patch": "p3-uni-stark-0.4.3-succinct-preprocessed.patch"
     },
     {
       "package": "sp1-hypercube",

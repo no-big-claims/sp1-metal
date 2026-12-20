@@ -1,7 +1,7 @@
 diff --git a/Cargo.toml b/Cargo.toml
 --- a/Cargo.toml
 +++ b/Cargo.toml
-@@ -64,6 +64,18 @@ features = [
+@@ -64,6 +64,21 @@ features = [
  [dependencies.itertools]
  version = "0.14.0"
  
@@ -10,6 +10,9 @@ diff --git a/Cargo.toml b/Cargo.toml
 +
 +[dependencies.metal-core]
 +path = "__SP1_METAL_CORE_CRATE__"
++
++[dependencies.metal-koalabear-air-dag]
++path = "__SP1_METAL_KOALABEAR_AIR_DAG_CRATE__"
 +
 +[dependencies.metal-koalabear-gkr]
 +path = "__SP1_METAL_KOALABEAR_GKR_CRATE__"
@@ -900,7 +903,7 @@ diff --git a/src/logup_gkr/logup_poly.rs b/src/logup_gkr/logup_poly.rs
                  layer,
                  &eval_point,
                  numerator_eval,
-diff --git a/var/folders/kz/9jp0zd8x45s4mtzdzf3ccnc80000gn/T/tmpkvtonuil/sp1-hypercube-6.4.0/src/logup_gkr/metal.rs b/src/logup_gkr/metal.rs
+diff --git a/src/logup_gkr/metal.rs b/src/logup_gkr/metal.rs
 new file mode 100644
 --- /dev/null
 +++ b/src/logup_gkr/metal.rs
@@ -3074,7 +3077,7 @@ diff --git a/src/logup_gkr/prover.rs b/src/logup_gkr/prover.rs
              // Observe the prover message.
              challenger.observe_ext_element(round_proof.numerator_0);
              challenger.observe_ext_element(round_proof.numerator_1);
-diff --git a/var/folders/kz/9jp0zd8x45s4mtzdzf3ccnc80000gn/T/tmpkvtonuil/sp1-hypercube-6.4.0/src/prover/metal_tcs.rs b/src/prover/metal_tcs.rs
+diff --git a/src/prover/metal_tcs.rs b/src/prover/metal_tcs.rs
 new file mode 100644
 --- /dev/null
 +++ b/src/prover/metal_tcs.rs
@@ -3366,3 +3369,566 @@ diff --git a/src/prover/zerocheck/fix_last_variable.rs b/src/prover/zerocheck/fi
  
      if poly.main_columns.num_real_entries() == 0 {
          // If the chip is pure padding, it's contribution to sumcheck is just zero, we don't need
+diff --git a/src/prover/zerocheck/metal.rs b/src/prover/zerocheck/metal.rs
+new file mode 100644
+--- /dev/null
++++ b/src/prover/zerocheck/metal.rs
+@@ -0,0 +1,359 @@
++// SPDX-License-Identifier: MIT OR Apache-2.0
++//! Zerocheck round reduction on Apple Metal via the embedded register-allocated
++//! DAG evaluator (`metal-koalabear-air-dag`).
++
++#![allow(clippy::too_many_arguments)]
++
++use std::collections::HashMap;
++use std::rc::Rc;
++use std::sync::{Arc, Mutex, OnceLock};
++
++use metal_koalabear_air_dag::{base_op, ext_op, DagOp, DagProgram};
++use slop_algebra::{Field, PrimeField32};
++use slop_multilinear::{Mle, PaddedMle};
++use slop_uni_stark::{Entry, SymbolicExpression};
++
++use crate::logup_gkr::metal::EF;
++
++const KB_P: u32 = 0x7f00_0001;
++const DEFAULT_MIN_PAIRS_FOR_GPU: usize = 64;
++
++fn min_pairs_for_gpu() -> usize {
++    static MIN: OnceLock<usize> = OnceLock::new();
++    *MIN.get_or_init(|| {
++        std::env::var("SP1_METAL_AIR_MIN_PAIRS")
++            .ok()
++            .and_then(|v| v.parse::<usize>().ok())
++            .map(|v| v.clamp(1, DEFAULT_MIN_PAIRS_FOR_GPU))
++            .unwrap_or(DEFAULT_MIN_PAIRS_FOR_GPU)
++    })
++}
++
++/// Whether every GPU AIR round is also computed on CPU and compared (`SP1_METAL_ZEROCHECK=check`).
++pub(crate) fn checking() -> bool {
++    static CHECK: OnceLock<bool> = OnceLock::new();
++    *CHECK.get_or_init(|| std::env::var("SP1_METAL_ZEROCHECK").as_deref() == Ok("check"))
++}
++
++fn to_monty<Fx: PrimeField32>(x: Fx) -> u32 {
++    (((x.as_canonical_u32() as u64) << 32) % KB_P as u64) as u32
++}
++
++fn as_words<T>(xs: &[T]) -> &[u8] {
++    // SAFETY: KoalaBear is repr(transparent) over u32 and BinomialExtensionField<KoalaBear, 4>
++    // is repr(C) over [u32; 4] Montgomery words with no padding.
++    unsafe { std::slice::from_raw_parts(xs.as_ptr().cast::<u8>(), std::mem::size_of_val(xs)) }
++}
++
++#[derive(Clone, Copy)]
++enum RawNode {
++    LoadMain(u32),
++    LoadPrep(u32),
++    LoadPv(u32),
++    Const(u32),
++    Add(usize, usize),
++    Sub(usize, usize),
++    Neg(usize),
++    Mul(usize, usize),
++}
++
++fn compile_symbolic_dag<Fx: PrimeField32>(
++    constraints: &[SymbolicExpression<Fx>],
++    ext_cols: bool,
++) -> (Vec<DagOp>, usize) {
++    let mut ptr_to_id: HashMap<usize, usize> = HashMap::new();
++    let mut nodes: Vec<(RawNode, bool)> = Vec::new();
++
++    fn visit<Fx: PrimeField32>(
++        e: &SymbolicExpression<Fx>,
++        ext_cols: bool,
++        ptr_to_id: &mut HashMap<usize, usize>,
++        nodes: &mut Vec<(RawNode, bool)>,
++    ) -> (usize, bool) {
++        fn visit_rc<Fx: PrimeField32>(
++            r: &Rc<SymbolicExpression<Fx>>,
++            ext_cols: bool,
++            ptr_to_id: &mut HashMap<usize, usize>,
++            nodes: &mut Vec<(RawNode, bool)>,
++        ) -> (usize, bool) {
++            let k = Rc::as_ptr(r) as usize;
++            if let Some(&id) = ptr_to_id.get(&k) {
++                return (id, nodes[id].1);
++            }
++            let out = visit(r, ext_cols, ptr_to_id, nodes);
++            ptr_to_id.insert(k, out.0);
++            out
++        }
++        let (raw, is_ext) = match e {
++            SymbolicExpression::Variable(v) => match v.entry {
++                Entry::Main { offset } | Entry::Permutation { offset } => {
++                    assert_eq!(offset, 0, "zerocheck AIR cannot read next-row offset {offset}");
++                    (RawNode::LoadMain(v.index as u32), ext_cols)
++                }
++                Entry::Preprocessed { offset } => {
++                    assert_eq!(offset, 0, "zerocheck AIR cannot read preprocessed offset {offset}");
++                    (RawNode::LoadPrep(v.index as u32), ext_cols)
++                }
++                Entry::Public | Entry::Challenge => (RawNode::LoadPv(v.index as u32), false),
++            },
++            SymbolicExpression::IsFirstRow
++            | SymbolicExpression::IsLastRow
++            | SymbolicExpression::IsTransition => (RawNode::Const(0), false),
++            SymbolicExpression::Constant(c) => (RawNode::Const(to_monty(*c)), false),
++            SymbolicExpression::Neg { x, .. } => {
++                let (a, ea) = visit_rc(x, ext_cols, ptr_to_id, nodes);
++                (RawNode::Neg(a), ea)
++            }
++            SymbolicExpression::Add { x, y, .. } => {
++                let (a, ea) = visit_rc(x, ext_cols, ptr_to_id, nodes);
++                let (b, eb) = visit_rc(y, ext_cols, ptr_to_id, nodes);
++                (RawNode::Add(a, b), ea || eb)
++            }
++            SymbolicExpression::Sub { x, y, .. } => {
++                let (a, ea) = visit_rc(x, ext_cols, ptr_to_id, nodes);
++                let (b, eb) = visit_rc(y, ext_cols, ptr_to_id, nodes);
++                (RawNode::Sub(a, b), ea || eb)
++            }
++            SymbolicExpression::Mul { x, y, .. } => {
++                let (a, ea) = visit_rc(x, ext_cols, ptr_to_id, nodes);
++                let (b, eb) = visit_rc(y, ext_cols, ptr_to_id, nodes);
++                (RawNode::Mul(a, b), ea || eb)
++            }
++        };
++        let id = nodes.len();
++        nodes.push((raw, is_ext));
++        (id, is_ext)
++    }
++
++    let mut root_uses: HashMap<usize, Vec<u32>> = HashMap::new();
++    for (k, c) in constraints.iter().enumerate() {
++        let (id, _) = visit(c, ext_cols, &mut ptr_to_id, &mut nodes);
++        root_uses.entry(id).or_default().push(k as u32);
++    }
++
++    let n = nodes.len();
++    let mut last_use = vec![0usize; n];
++    for (id, (raw, _)) in nodes.iter().enumerate() {
++        last_use[id] = id;
++        match *raw {
++            RawNode::Neg(a) => last_use[a] = last_use[a].max(id),
++            RawNode::Add(a, b) | RawNode::Sub(a, b) | RawNode::Mul(a, b) => {
++                last_use[a] = last_use[a].max(id);
++                last_use[b] = last_use[b].max(id);
++            }
++            _ => {}
++        }
++    }
++
++    let mut reg_of = vec![0u8; n];
++    let mut free_regs: Vec<u8> = Vec::new();
++    let mut next_reg = 0usize;
++    let mut ops = Vec::with_capacity(n + constraints.len());
++
++    for id in 0..n {
++        let (raw, is_ext) = nodes[id];
++        let (to_free, (op, s0, s1, imm)) = match raw {
++            RawNode::LoadMain(c) => (Vec::new(), (base_op::LOAD_MAIN, 0u8, 0u8, c)),
++            RawNode::LoadPrep(c) => (Vec::new(), (base_op::LOAD_PREP, 0u8, 0u8, c)),
++            RawNode::LoadPv(c) => (Vec::new(), (base_op::LOAD_PV, 0u8, 0u8, c)),
++            RawNode::Const(c) => (Vec::new(), (base_op::CONST, 0u8, 0u8, c)),
++            RawNode::Neg(a) => {
++                let ra = reg_of[a];
++                let mut f = Vec::new();
++                if last_use[a] == id {
++                    f.push(ra);
++                }
++                let opcode = if !ext_cols {
++                    base_op::NEG
++                } else if nodes[a].1 {
++                    ext_op::NEG_E
++                } else {
++                    ext_op::NEG_B
++                };
++                (f, (opcode, ra, 0, 0))
++            }
++            RawNode::Add(a, b) => {
++                let (ra, rb) = (reg_of[a], reg_of[b]);
++                let mut f = Vec::new();
++                if last_use[a] == id {
++                    f.push(ra);
++                }
++                if last_use[b] == id && b != a {
++                    f.push(rb);
++                }
++                let (opcode, x0, x1) = if !ext_cols {
++                    (base_op::ADD, ra, rb)
++                } else {
++                    match (nodes[a].1, nodes[b].1) {
++                        (true, true) => (ext_op::ADD_EE, ra, rb),
++                        (true, false) => (ext_op::ADD_EB, ra, rb),
++                        (false, true) => (ext_op::ADD_EB, rb, ra),
++                        (false, false) => (ext_op::ADD_BB, ra, rb),
++                    }
++                };
++                (f, (opcode, x0, x1, 0))
++            }
++            RawNode::Sub(a, b) => {
++                let (ra, rb) = (reg_of[a], reg_of[b]);
++                let mut f = Vec::new();
++                if last_use[a] == id {
++                    f.push(ra);
++                }
++                if last_use[b] == id && b != a {
++                    f.push(rb);
++                }
++                let opcode = if !ext_cols {
++                    base_op::SUB
++                } else {
++                    match (nodes[a].1, nodes[b].1) {
++                        (true, true) => ext_op::SUB_EE,
++                        (true, false) => ext_op::SUB_EB,
++                        (false, true) => ext_op::SUB_BE,
++                        (false, false) => ext_op::SUB_BB,
++                    }
++                };
++                (f, (opcode, ra, rb, 0))
++            }
++            RawNode::Mul(a, b) => {
++                let (ra, rb) = (reg_of[a], reg_of[b]);
++                let mut f = Vec::new();
++                if last_use[a] == id {
++                    f.push(ra);
++                }
++                if last_use[b] == id && b != a {
++                    f.push(rb);
++                }
++                let (opcode, x0, x1) = if !ext_cols {
++                    (base_op::MUL, ra, rb)
++                } else {
++                    match (nodes[a].1, nodes[b].1) {
++                        (true, true) => (ext_op::MUL_EE, ra, rb),
++                        (true, false) => (ext_op::MUL_EB, ra, rb),
++                        (false, true) => (ext_op::MUL_EB, rb, ra),
++                        (false, false) => (ext_op::MUL_BB, ra, rb),
++                    }
++                };
++                (f, (opcode, x0, x1, 0))
++            }
++        };
++        let dst = if let Some(r) = free_regs.pop() {
++            r
++        } else {
++            assert!(next_reg < 256, "AIR DAG exceeded 256 live registers");
++            let r = next_reg as u8;
++            next_reg += 1;
++            r
++        };
++        reg_of[id] = dst;
++        ops.push(DagOp::pack(op, dst, s0, s1, imm));
++        for r in to_free {
++            free_regs.push(r);
++        }
++        if let Some(ks) = root_uses.get(&id) {
++            let acc_op = if !ext_cols {
++                base_op::ACC
++            } else if is_ext {
++                ext_op::ACC_E
++            } else {
++                ext_op::ACC_B
++            };
++            for &k in ks {
++                ops.push(DagOp::pack(acc_op, 0, dst, 0, k));
++            }
++        }
++        if last_use[id] == id {
++            free_regs.push(dst);
++        }
++    }
++    (ops, next_reg)
++}
++
++fn program_for<Fx: PrimeField32>(
++    key: &str,
++    ext_columns: bool,
++    constraints: impl FnOnce() -> Vec<SymbolicExpression<Fx>>,
++) -> Arc<DagProgram> {
++    static CACHE: OnceLock<Mutex<HashMap<String, Arc<DagProgram>>>> = OnceLock::new();
++    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
++    if let Some(hit) = cache.lock().expect("air dag cache poisoned").get(key) {
++        return Arc::clone(hit);
++    }
++    let cs = constraints();
++    let (ops, regs) = compile_symbolic_dag(&cs, ext_columns);
++    let program = Arc::new(metal_koalabear_air_dag::context().upload_program(
++        &ops,
++        regs,
++        ext_columns,
++    ));
++    let mut guard = cache.lock().expect("air dag cache poisoned");
++    Arc::clone(guard.entry(key.to_string()).or_insert(program))
++}
++
++/// Evaluates the three zerocheck round sums `(y0, y2, y4)` on Metal.
++pub(crate) fn sum_as_poly<Fx: PrimeField32, C: Field>(
++    chip_name: &str,
++    is_first_round: bool,
++    ext_columns: bool,
++    constraints: impl FnOnce() -> Vec<SymbolicExpression<Fx>>,
++    public_values: &[Fx],
++    powers_of_alpha: &[EF],
++    gkr_powers: &[EF],
++    partial_lagrange: &Mle<EF>,
++    preprocessed: Option<&PaddedMle<C>>,
++    main: &PaddedMle<C>,
++) -> Option<(EF, EF, EF)> {
++    let main_inner = main.inner().as_ref()?;
++    let main_w = main_inner.num_polynomials();
++    let rows = main_inner.guts().sizes()[0];
++    let pairs = main.num_real_entries().div_ceil(2);
++    if main_w == 0 || rows == 0 || pairs == 0 {
++        return None;
++    }
++    if pairs < min_pairs_for_gpu() && !checking() {
++        return None;
++    }
++    let prep_inner = preprocessed.and_then(|p| p.inner().as_ref());
++    let prep_w = preprocessed.map_or(0, PaddedMle::num_polynomials);
++    let prep_rows = prep_inner.map_or(0, |p| p.guts().sizes()[0]);
++    if prep_w > 0 && prep_inner.is_none() {
++        return None;
++    }
++    if gkr_powers.len() < main_w + prep_w {
++        return None;
++    }
++    let eq = partial_lagrange.guts().as_slice();
++    if eq.len() < pairs {
++        return None;
++    }
++
++    let key = format!(
++        "{chip_name}:{ext_columns}:m{main_w}:p{prep_w}:c{}",
++        powers_of_alpha.len()
++    );
++    let program = program_for(&key, ext_columns, constraints);
++    let pv_monty: Vec<u32> = public_values.iter().map(|x| to_monty(*x)).collect();
++    let main_bytes = as_words(main_inner.guts().as_slice());
++    let prep_bytes = prep_inner.map_or(&[][..], |p| as_words(p.guts().as_slice()));
++
++    let out = metal_koalabear_air_dag::context().reduce_round(
++        &key,
++        &program,
++        is_first_round,
++        main_bytes,
++        prep_bytes,
++        &pv_monty,
++        as_words(&eq[..pairs]),
++        as_words(powers_of_alpha),
++        as_words(gkr_powers),
++        pairs,
++        rows,
++        main_w,
++        prep_w,
++        prep_rows,
++    );
++    // SAFETY: EF (`BinomialExtensionField<KoalaBear, 4>`) is repr(C) over `[u32; 4]` Montgomery words.
++    let y0: EF = unsafe { std::mem::transmute(out[0]) };
++    let y2: EF = unsafe { std::mem::transmute(out[1]) };
++    let y4: EF = unsafe { std::mem::transmute(out[2]) };
++    Some((y0, y2, y4))
++}
+diff --git a/src/prover/zerocheck/mod.rs b/src/prover/zerocheck/mod.rs
+--- a/src/prover/zerocheck/mod.rs
++++ b/src/prover/zerocheck/mod.rs
+@@ -1,6 +1,7 @@
+ //! Zerocheck Sumcheck polynomial.
+ 
+ mod fix_last_variable;
++pub(crate) mod metal;
+ mod sum_as_poly;
+ 
+ use std::fmt::Debug;
+diff --git a/src/prover/zerocheck/sum_as_poly.rs b/src/prover/zerocheck/sum_as_poly.rs
+--- a/src/prover/zerocheck/sum_as_poly.rs
++++ b/src/prover/zerocheck/sum_as_poly.rs
+@@ -50,6 +50,72 @@ where
+     F: Field,
+     EF: ExtensionField<F>,
+ {
++    fn metal_sum_as_poly<K, const IS_FIRST_ROUND: bool>(
++        &self,
++        partial_lagrange: &Mle<EF>,
++        preprocessed_values: Option<&PaddedMle<K>>,
++        main_values: &PaddedMle<K>,
++    ) -> Option<(EF, EF, EF)>
++    where
++        K: ExtensionField<F>,
++        EF: ExtensionField<K>,
++        A: MachineAir<F> + slop_air::Air<slop_uni_stark::SymbolicAirBuilder<F>>,
++    {
++        use std::any::TypeId;
++        type MetalEF = crate::logup_gkr::metal::EF;
++        type MetalF = crate::logup_gkr::metal::BaseField;
++        let ext_columns = TypeId::of::<K>() == TypeId::of::<MetalEF>();
++        if !ext_columns && TypeId::of::<K>() != TypeId::of::<MetalF>() {
++            return None;
++        }
++        if TypeId::of::<EF>() != TypeId::of::<MetalEF>()
++            || TypeId::of::<F>() != TypeId::of::<MetalF>()
++        {
++            return None;
++        }
++        // SAFETY: TypeId checks above verify F == KoalaBear and EF == BinomialExtensionField<KoalaBear, 4>.
++        let eq: &Mle<MetalEF> = unsafe { &*std::ptr::from_ref(partial_lagrange).cast() };
++        let alpha: &[MetalEF] = unsafe {
++            &*(std::ptr::from_ref::<[EF]>(&self.powers_of_alpha) as *const [MetalEF])
++        };
++        let gkr: &[MetalEF] = unsafe {
++            &*(std::ptr::from_ref::<[EF]>(&self.gkr_powers) as *const [MetalEF])
++        };
++        let public_values: &[MetalF] = unsafe {
++            &*(std::ptr::from_ref::<[F]>(&self.public_values) as *const [MetalF])
++        };
++        let air = self.air.clone();
++        let name = MachineAir::<F>::name(air.as_ref());
++        let prep_width = MachineAir::<F>::preprocessed_width(air.as_ref());
++        let out = super::metal::sum_as_poly(
++            &name,
++            IS_FIRST_ROUND,
++            ext_columns,
++            || {
++                let cs = slop_uni_stark::get_symbolic_constraints(
++                    air.as_ref(),
++                    prep_width,
++                    crate::PROOF_MAX_NUM_PVS,
++                );
++                // SAFETY: F == MetalF verified above.
++                unsafe {
++                    std::mem::transmute_copy::<
++                        std::mem::ManuallyDrop<Vec<slop_uni_stark::SymbolicExpression<F>>>,
++                        Vec<slop_uni_stark::SymbolicExpression<MetalF>>,
++                    >(&std::mem::ManuallyDrop::new(cs))
++                }
++            },
++            public_values,
++            alpha,
++            gkr,
++            eq,
++            preprocessed_values,
++            main_values,
++        )?;
++        // SAFETY: EF == MetalEF verified above.
++        Some(unsafe { std::mem::transmute_copy(&out) })
++    }
++
+     pub(crate) fn sum_as_poly_in_last_variable<K, const IS_FIRST_ROUND: bool>(
+         &self,
+         partial_lagrange: &Mle<EF>,
+@@ -59,8 +125,21 @@ where
+     where
+         K: ExtensionField<F>,
+         EF: ExtensionField<K>,
+-        A: for<'b> Air<ConstraintSumcheckFolder<'b, F, K, EF>> + MachineAir<F>,
++        A: for<'b> Air<ConstraintSumcheckFolder<'b, F, K, EF>>
++            + MachineAir<F>
++            + slop_air::Air<slop_uni_stark::SymbolicAirBuilder<F>>,
+     {
++        let checking = super::metal::checking();
++        let metal_out = self.metal_sum_as_poly::<K, IS_FIRST_ROUND>(
++            partial_lagrange,
++            preprocessed_values,
++            main_values,
++        );
++        if let Some(res) = metal_out {
++            if !checking {
++                return res;
++            }
++        }
+         let air = self.air.clone();
+         let public_values = self.public_values.clone();
+         let powers_of_alpha = self.powers_of_alpha.clone();
+@@ -173,10 +252,19 @@ where
+                 })
+                 .collect::<Vec<_>>();
+ 
+-            cumul_ys.into_iter().fold(
++            let cpu_ys = cumul_ys.into_iter().fold(
+                 (EF::zero(), EF::zero(), EF::zero()),
+                 |(y_0, y_2, y_4), (y_0_i, y_2_i, y_4_i)| (y_0 + y_0_i, y_2 + y_2_i, y_4 + y_4_i),
+-            )
++            );
++            if let Some(gpu_ys) = metal_out {
++                assert_eq!(
++                    gpu_ys,
++                    cpu_ys,
++                    "Metal DAG AIR zerocheck disagreed with CPU on chip {} (first_round={IS_FIRST_ROUND})",
++                    MachineAir::<F>::name(self.air.as_ref()),
++                );
++            }
++            cpu_ys
+         }
+     }
+ }
+@@ -195,7 +283,9 @@ pub fn zerocheck_sum_as_poly_in_last_variable<
+     claim: Option<EF>,
+ ) -> UnivariatePolynomial<EF>
+ where
+-    AirData: for<'b> Air<ConstraintSumcheckFolder<'b, F, K, EF>> + MachineAir<F>,
++    AirData: for<'b> Air<ConstraintSumcheckFolder<'b, F, K, EF>>
++        + MachineAir<F>
++        + slop_air::Air<slop_uni_stark::SymbolicAirBuilder<F>>,
+ {
+     let num_real_entries = poly.main_columns.num_real_entries();
+     if num_real_entries == 0 {
+@@ -209,9 +299,7 @@ where
+     let (rest_point_host, last) = poly.zeta.split_at(poly.zeta.dimension() - 1);
+     let last = *last[0];
+ 
+-    // TODO:  Optimization of computing this once per zerocheck sumcheck.
+-    let partial_lagrange: Mle<EF> = Mle::partial_lagrange(&rest_point_host);
+-    let partial_lagrange = Arc::new(partial_lagrange);
++    let partial_lagrange = eq_cache::partial_lagrange(&rest_point_host);
+ 
+     // For the first round, we know that at point 0 and 1, the zerocheck polynomial will evaluate to
+     // 0. For all rounds, we can find a root of the zerocheck polynomial by finding a root of
+@@ -438,3 +526,44 @@ pub fn increment_y_values<
+     air.eval(&mut folder);
+     *y_4 += (folder.accumulator + gkr_adjustment_4) * eq;
+ }
++
++
++// Origin: hashberg-io/sp1-metal v1.0.0 (ff254ad2eaa0e5af113c4432fee69a86a5034ba5),
++// crates/vendor/sp1-hypercube/src/prover/zerocheck/sum_as_poly.rs (eq_cache).
++mod eq_cache {
++    use std::any::TypeId;
++    use std::cell::RefCell;
++    use std::mem::{transmute_copy, ManuallyDrop};
++    use std::sync::Arc;
++
++    use slop_algebra::Field;
++    use slop_multilinear::{Mle, Point};
++
++    type MetalEF = crate::logup_gkr::metal::EF;
++
++    thread_local! {
++        static LAST: RefCell<Option<(Vec<MetalEF>, Arc<Mle<MetalEF>>)>> =
++            const { RefCell::new(None) };
++    }
++
++    pub fn partial_lagrange<EF: Field>(point: &Point<EF>) -> Arc<Mle<EF>> {
++        if TypeId::of::<EF>() != TypeId::of::<MetalEF>() {
++            return Arc::new(Mle::partial_lagrange(point));
++        }
++        // SAFETY: EF == MetalEF checked immediately above.
++        let concrete: &Point<MetalEF> = unsafe { &*std::ptr::from_ref(point).cast() };
++        let coords: Vec<MetalEF> = concrete.iter().copied().collect();
++        let built = LAST.with(|last| {
++            if let Some((key, table)) = last.borrow().as_ref() {
++                if *key == coords {
++                    return Arc::clone(table);
++                }
++            }
++            let table = Arc::new(Mle::partial_lagrange(concrete));
++            *last.borrow_mut() = Some((coords, Arc::clone(&table)));
++            table
++        });
++        // SAFETY: EF == MetalEF checked immediately above.
++        unsafe { transmute_copy(&ManuallyDrop::new(built)) }
++    }
++}

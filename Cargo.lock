@@ -506,6 +506,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "metal-koalabear-air-dag"
+version = "0.1.0"
+dependencies = [
+ "metal",
+ "metal-core",
+ "metal-dispatch-hooks",
+ "rand",
+ "slop-algebra",
+ "slop-koala-bear",
+]
+
+[[package]]
 name = "metal-koalabear-commit"
 version = "0.1.0"
 dependencies = [

@@ -533,6 +533,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "metal-koalabear-gkr"
+version = "0.1.0"
+dependencies = [
+ "metal",
+ "metal-core",
+]
+
+[[package]]
 name = "metal-koalabear-logup"
 version = "0.1.0"
 dependencies = [

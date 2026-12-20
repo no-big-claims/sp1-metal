@@ -16,4 +16,9 @@ https://github.com/Consensys/gnark-crypto
 The BN254 Poseidon2 constants reference HorizenLabs/poseidon2.
 MIT OR Apache-2.0. https://github.com/HorizenLabs/poseidon2
 
+Inner SP1 6.4.0 Metal prover kernels and integration hooks in the
+`sp1-6.4.0-slop-6.4.0` backend derive in part from Hashberg Ltd's sp1-metal
+v1.0.0 (`ff254ad2eaa0e5af113c4432fee69a86a5034ba5`), Copyright (c) 2026
+Hashberg Ltd. MIT OR Apache-2.0. https://github.com/hashberg-io/sp1-metal
+
 The license texts accompany this distribution.

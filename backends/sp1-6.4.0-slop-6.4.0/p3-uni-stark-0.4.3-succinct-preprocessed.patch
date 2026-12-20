@@ -1,0 +1,13 @@
+diff --git a/src/symbolic_builder.rs b/src/symbolic_builder.rs
+--- a/src/symbolic_builder.rs
++++ b/src/symbolic_builder.rs
+@@ -76,7 +76,8 @@ impl<F: Field> SymbolicAirBuilder<F> {
+             .into_iter()
+             .flat_map(|offset| {
+                 (0..preprocessed_width)
+-                    .map(move |index| SymbolicVariable::new(Entry::Main { offset }, index))
++                    // Origin: hashberg-io/sp1-metal v1.0.0 (ff254ad2eaa0e5af113c4432fee69a86a5034ba5)
++                    .map(move |index| SymbolicVariable::new(Entry::Preprocessed { offset }, index))
+             })
+             .collect();
+         let main_values = [0, 1]

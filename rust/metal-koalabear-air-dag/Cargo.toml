@@ -1,0 +1,16 @@
+[package]
+name = "metal-koalabear-air-dag"
+version = "0.1.0"
+edition = "2021"
+description = "Register-allocated Apple Metal DAG evaluator for KoalaBear AIR zerocheck rounds (build-time embedded metallib)"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+metal = "0.29"
+metal-core = { path = "../metal-core" }
+
+[dev-dependencies]
+metal-dispatch-hooks = { path = "../../crates/metal-dispatch-hooks" }
+rand = "0.8"
+slop-algebra = ">=6.4.0, <=6.5.0"
+slop-koala-bear = ">=6.4.0, <=6.5.0"

@@ -3,11 +3,17 @@
 
 use ff::PrimeField;
 use metal::{
-    objc::rc::autoreleasepool, Buffer, CommandQueue, ComputePipelineState, Device,
-    MTLCommandBufferStatus, MTLResourceOptions, MTLSize,
+    objc::{msg_send, rc::autoreleasepool, runtime::Object, sel, sel_impl},
+    Buffer, CommandBufferRef, CommandQueue, ComputePipelineState, Device, MTLCommandBufferStatus,
+    MTLResourceOptions, MTLSize,
 };
 use slop_bn254::{bn254_poseidon2_rc3, Bn254Fr, FFBn254Fr};
-use std::{ffi::c_void, mem::size_of};
+use std::{
+    ffi::{c_void, CStr},
+    mem::size_of,
+    os::raw::c_char,
+    time::Instant,
+};
 use thiserror::Error;
 
 const FR_P: [u32; 8] = [
@@ -85,8 +91,12 @@ pub enum Poseidon2Error {
     InvalidDigestCount(usize),
     #[error("non-canonical BN254 scalar field element")]
     InvalidFieldElement,
-    #[error("Metal command failed with status {0:?}")]
-    Command(MTLCommandBufferStatus),
+    #[error("Metal command failed with status {status:?} ({detail}; {context})")]
+    Command {
+        status: MTLCommandBufferStatus,
+        detail: String,
+        context: String,
+    },
     #[error("dispatch observer failed: {0}")]
     Observer(String),
 }
@@ -208,10 +218,18 @@ impl MetalPoseidon2 {
                 MTLSize::new(threadgroup_width, 1, 1),
             );
             encoder.end_encoding();
+            let started = Instant::now();
             command_buffer.commit();
             command_buffer.wait_until_completed();
             if command_buffer.status() != MTLCommandBufferStatus::Completed {
-                return Err(Poseidon2Error::Command(command_buffer.status()));
+                return Err(Poseidon2Error::Command {
+                    status: command_buffer.status(),
+                    detail: command_buffer_error_detail(command_buffer),
+                    context: format!(
+                        "op=hash_rows height={height} width={width} elapsed_ms={:.3}",
+                        started.elapsed().as_secs_f64() * 1000.0,
+                    ),
+                });
             }
             metal_dispatch_hooks::notify_dispatch_completed("outer-merkle", self.device_name())
                 .map_err(Poseidon2Error::Observer)?;
@@ -263,10 +281,18 @@ impl MetalPoseidon2 {
                 MTLSize::new(threadgroup_width, 1, 1),
             );
             encoder.end_encoding();
+            let started = Instant::now();
             command_buffer.commit();
             command_buffer.wait_until_completed();
             if command_buffer.status() != MTLCommandBufferStatus::Completed {
-                return Err(Poseidon2Error::Command(command_buffer.status()));
+                return Err(Poseidon2Error::Command {
+                    status: command_buffer.status(),
+                    detail: command_buffer_error_detail(command_buffer),
+                    context: format!(
+                        "op=compress_pairs parents={parent_count} elapsed_ms={:.3}",
+                        started.elapsed().as_secs_f64() * 1000.0,
+                    ),
+                });
             }
             metal_dispatch_hooks::notify_dispatch_completed("outer-merkle", self.device_name())
                 .map_err(Poseidon2Error::Observer)?;
@@ -277,6 +303,195 @@ impl MetalPoseidon2 {
             };
             Ok(output)
         })
+    }
+
+    /// Hashes all rows and builds every BN254 Poseidon2 Merkle tree layer in a
+    /// single Metal command buffer submission.
+    pub fn build_tree_raw(
+        &self,
+        values: &[u32],
+        height: usize,
+        width: usize,
+    ) -> Result<Vec<Vec<Fr>>, Poseidon2Error> {
+        let expected = height
+            .checked_mul(width)
+            .ok_or(Poseidon2Error::IndexOverflow)?;
+        if height > u32::MAX as usize || width > u32::MAX as usize || expected > u32::MAX as usize {
+            return Err(Poseidon2Error::IndexOverflow);
+        }
+        if values.len() != expected {
+            return Err(Poseidon2Error::InvalidDimensions {
+                actual: values.len(),
+                expected,
+            });
+        }
+        if height == 0 {
+            return Ok(Vec::new());
+        }
+        let padded = height.next_power_of_two();
+        if padded > u32::MAX as usize {
+            return Err(Poseidon2Error::IndexOverflow);
+        }
+
+        autoreleasepool(|| {
+            let num_levels = padded.trailing_zeros() as usize + 1;
+            let levels: Vec<Buffer> = (0..num_levels)
+                .map(|l| {
+                    let count = padded >> l;
+                    self.device.new_buffer(
+                        (count * size_of::<Fr>()) as u64,
+                        MTLResourceOptions::StorageModeShared,
+                    )
+                })
+                .collect();
+
+            if width == 0 {
+                unsafe {
+                    std::ptr::write_bytes(levels[0].contents().cast::<Fr>(), 0, padded);
+                }
+                if padded == 1 {
+                    return Ok(vec![vec![Fr::default()]]);
+                }
+            } else if padded > height {
+                unsafe {
+                    std::ptr::write_bytes(
+                        levels[0].contents().cast::<Fr>().add(height),
+                        0,
+                        padded - height,
+                    );
+                }
+            }
+
+            let values_buffer = if width > 0 {
+                let bytes = std::mem::size_of_val(values);
+                if bytes > 0 && (values.as_ptr() as usize).is_multiple_of(16 * 1024) {
+                    Some(self.device.new_buffer_with_bytes_no_copy(
+                        values.as_ptr().cast(),
+                        bytes as u64,
+                        MTLResourceOptions::StorageModeShared,
+                        None,
+                    ))
+                } else {
+                    Some(buffer_from_slice(&self.device, values))
+                }
+            } else {
+                None
+            };
+
+            let command_buffer = self.queue.new_command_buffer();
+            if let Some(ref values_buf) = values_buffer {
+                let height_u32 = height as u32;
+                let width_u32 = width as u32;
+                let encoder = command_buffer.new_compute_command_encoder();
+                encoder.set_compute_pipeline_state(&self.hash_pipeline);
+                encoder.set_buffer(0, Some(values_buf), 0);
+                encoder.set_buffer(1, Some(&levels[0]), 0);
+                encoder.set_buffer(2, Some(&self.round_constants), 0);
+                encoder.set_bytes(
+                    3,
+                    size_of::<u32>() as u64,
+                    (&height_u32 as *const u32).cast::<c_void>(),
+                );
+                encoder.set_bytes(
+                    4,
+                    size_of::<u32>() as u64,
+                    (&width_u32 as *const u32).cast::<c_void>(),
+                );
+                let threadgroup_width = self
+                    .hash_pipeline
+                    .thread_execution_width()
+                    .min(self.hash_pipeline.max_total_threads_per_threadgroup())
+                    .max(1);
+                encoder.dispatch_threads(
+                    MTLSize::new(height as u64, 1, 1),
+                    MTLSize::new(threadgroup_width, 1, 1),
+                );
+                encoder.end_encoding();
+            }
+
+            let compress_tg = self
+                .compress_pipeline
+                .thread_execution_width()
+                .min(self.compress_pipeline.max_total_threads_per_threadgroup())
+                .max(1);
+            for l in 1..num_levels {
+                let parents = padded >> l;
+                let parents_u32 = parents as u32;
+                let encoder = command_buffer.new_compute_command_encoder();
+                encoder.set_compute_pipeline_state(&self.compress_pipeline);
+                encoder.set_buffer(0, Some(&levels[l - 1]), 0);
+                encoder.set_buffer(1, Some(&levels[l]), 0);
+                encoder.set_buffer(2, Some(&self.round_constants), 0);
+                encoder.set_bytes(
+                    3,
+                    size_of::<u32>() as u64,
+                    (&parents_u32 as *const u32).cast::<c_void>(),
+                );
+                encoder.dispatch_threads(
+                    MTLSize::new(parents as u64, 1, 1),
+                    MTLSize::new(compress_tg, 1, 1),
+                );
+                encoder.end_encoding();
+            }
+
+            let started = Instant::now();
+            command_buffer.commit();
+            command_buffer.wait_until_completed();
+            if command_buffer.status() != MTLCommandBufferStatus::Completed {
+                return Err(Poseidon2Error::Command {
+                    status: command_buffer.status(),
+                    detail: command_buffer_error_detail(command_buffer),
+                    context: format!(
+                        "op=build_tree height={height} padded={padded} width={width} levels={num_levels} elapsed_ms={:.3}",
+                        started.elapsed().as_secs_f64() * 1000.0,
+                    ),
+                });
+            }
+            metal_dispatch_hooks::notify_dispatch_completed("outer-merkle", self.device_name())
+                .map_err(Poseidon2Error::Observer)?;
+
+            let mut output = Vec::with_capacity(num_levels);
+            for (l, buf) in levels.iter().enumerate() {
+                let count = padded >> l;
+                let layer = unsafe {
+                    std::slice::from_raw_parts(buf.contents().cast::<Fr>(), count).to_vec()
+                };
+                output.push(layer);
+            }
+            Ok(output)
+        })
+    }
+}
+
+#[allow(unexpected_cfgs)]
+fn command_buffer_error_detail(cb: &CommandBufferRef) -> String {
+    unsafe {
+        let err: *mut Object = msg_send![cb, error];
+        if err.is_null() {
+            return "no NSError".to_string();
+        }
+        let code: isize = msg_send![err, code];
+        let domain: *mut Object = msg_send![err, domain];
+        let domain_str = nsstring_to_string(domain);
+        let desc: *mut Object = msg_send![err, localizedDescription];
+        let desc_str = nsstring_to_string(desc);
+        format!(
+            "domain={domain_str} code={code} (0x{:08x}) desc={desc_str:?}",
+            code as u32
+        )
+    }
+}
+
+#[allow(unexpected_cfgs)]
+unsafe fn nsstring_to_string(obj: *mut Object) -> String {
+    if obj.is_null() {
+        return "<nil>".to_string();
+    }
+    let ptr: *const c_char = msg_send![obj, UTF8String];
+    if ptr.is_null() {
+        "<nil>".to_string()
+    } else {
+        CStr::from_ptr(ptr).to_string_lossy().into_owned()
     }
 }
 
@@ -491,5 +706,34 @@ mod tests {
         })
         .join()
         .unwrap();
+    }
+
+    #[test]
+    fn build_tree_raw_matches_layer_by_layer_reference() {
+        let gpu = MetalPoseidon2::new().unwrap();
+        let mut rng = StdRng::seed_from_u64(0xb01d_2026);
+        for (height, width) in [(1usize, 9usize), (13, 21), (64, 17)] {
+            let values = (0..height * width)
+                .map(|_| KoalaBear::from_canonical_u32(rng.gen_range(0..0x7f00_0001)))
+                .collect::<Vec<_>>();
+            let raw = as_raw(&values);
+            let actual = gpu.build_tree_raw(raw, height, width).unwrap();
+
+            let mut expected_leaves = gpu.hash_rows_raw(raw, height, width).unwrap();
+            expected_leaves.resize(height.next_power_of_two(), Fr::default());
+            let mut expected = vec![expected_leaves];
+            while expected.last().unwrap().len() > 1 {
+                expected.push(gpu.compress_pairs(expected.last().unwrap()).unwrap());
+            }
+
+            assert_eq!(
+                actual.len(),
+                expected.len(),
+                "height={height} width={width}"
+            );
+            for (l, (got, want)) in actual.iter().zip(expected.iter()).enumerate() {
+                assert_eq!(got, want, "height={height} width={width} level={l}");
+            }
+        }
     }
 }

@@ -24,6 +24,19 @@ class OverlayTests(unittest.TestCase):
             self.assertTrue((spec_dir / item["patch"]).is_file())
             self.assertNotIn("patch_sha256", item)
 
+    def test_sp1_640_spec_loads_and_patches_exist(self):
+        spec, spec_dir = overlay.load_spec("sp1-6.4.0-slop-6.4.0")
+        self.assertEqual(spec["schema"], "sp1-metal.overlay-spec.v1")
+        self.assertEqual(spec["id"], "sp1-6.4.0-slop-6.4.0")
+        self.assertEqual(spec["sp1_version"], "6.4.0")
+        self.assertEqual(spec["slop_version"], "6.4.0")
+        self.assertEqual(len(spec["patches"]), 8)
+        for local_rel in spec["kernel_bindings"].values():
+            self.assertTrue((overlay.ROOT / local_rel / "Cargo.toml").is_file())
+        for item in spec["patches"]:
+            self.assertTrue((spec_dir / item["patch"]).is_file())
+            self.assertNotIn("patch_sha256", item)
+
     def test_unknown_spec_and_traversal_rejected(self):
         for bad in ("../escape", "nonexistent-spec", "UPPERCASE"):
             with self.assertRaises((ValueError, FileNotFoundError)):
@@ -145,6 +158,11 @@ class OverlayTests(unittest.TestCase):
 
             self.assertEqual(result_plain["schema"], "sp1-metal.prepared-overlay.v2")
             self.assertNotIn("provenance", result_plain)
+            self.assertIn('sp1-sdk = "=6.2.2"', result_plain["cargo_pins"])
+            self.assertIn(
+                'demo = { version = "=1.0.0", default-features = false }',
+                result_plain["cargo_pins"],
+            )
             self.assertIn("[patch.crates-io]", result_plain["cargo_patches"])
             self.assertIn(
                 str(out_plain.resolve() / "demo-1.0.0"), result_plain["cargo_patches"]
@@ -390,6 +408,102 @@ class OverlayTests(unittest.TestCase):
                 overlay.prepare(out, spec_id="test-spec", cache=cache, offline=True)
             self.assertEqual(observed_after_patch, [applied_content])
             self.assertFalse(out.exists())
+
+    def test_verify_resolution_accepts_overlay_and_rejects_registry_bypass(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fake_repo, cache = self._build_fixture(
+                root,
+                {"Cargo.toml": '[package]\nname = "demo"\nversion = "1.0.0"\n'},
+                (
+                    "--- a/Cargo.toml\n"
+                    "+++ b/Cargo.toml\n"
+                    "@@ -1,3 +1,4 @@\n"
+                    " [package]\n"
+                    ' name = "demo"\n'
+                    ' version = "1.0.0"\n'
+                    "+# patched\n"
+                ),
+            )
+            out = root / "prepared"
+            with patch.object(overlay, "ROOT", fake_repo):
+                overlay.prepare(out, spec_id="test-spec", cache=cache, offline=True)
+            manifest = root / "consumer" / "Cargo.toml"
+            manifest.parent.mkdir()
+            manifest.write_text('[package]\nname = "consumer"\nversion = "0.1.0"\n')
+
+            ok_meta = json.dumps(
+                {
+                    "packages": [
+                        {
+                            "name": "demo",
+                            "version": "1.0.0",
+                            "source": None,
+                            "manifest_path": str(
+                                (out / "demo-1.0.0" / "Cargo.toml").resolve()
+                            ),
+                        }
+                    ]
+                }
+            )
+            bypass_meta = json.dumps(
+                {
+                    "packages": [
+                        {
+                            "name": "demo",
+                            "version": "1.1.0",
+                            "source": "registry+https://github.com/rust-lang/crates.io-index",
+                            "manifest_path": str(
+                                root / "registry/demo-1.1.0/Cargo.toml"
+                            ),
+                        }
+                    ]
+                }
+            )
+
+            class _Proc:
+                def __init__(self, stdout: str):
+                    self.returncode = 0
+                    self.stdout = stdout
+                    self.stderr = ""
+
+            with (
+                patch.object(overlay, "ROOT", fake_repo),
+                patch.object(
+                    overlay.subprocess, "run", return_value=_Proc(ok_meta)
+                ) as run_ok,
+            ):
+                report = overlay.verify_resolution(manifest, out, spec_id="test-spec")
+            self.assertTrue(report["verified"])
+            self.assertIn("demo", report["patched_crates"])
+            self.assertEqual(report["cwd"], str(manifest.parent.resolve()))
+            self.assertEqual(run_ok.call_args.kwargs["cwd"], manifest.parent.resolve())
+
+            build_subdir = manifest.parent / "subdir"
+            build_subdir.mkdir()
+            with (
+                patch.object(overlay, "ROOT", fake_repo),
+                patch.object(
+                    overlay.subprocess, "run", return_value=_Proc(ok_meta)
+                ) as run_cwd,
+            ):
+                report_cwd = overlay.verify_resolution(
+                    manifest, out, spec_id="test-spec", cwd=build_subdir
+                )
+            self.assertEqual(report_cwd["cwd"], str(build_subdir.resolve()))
+            self.assertEqual(run_cwd.call_args.kwargs["cwd"], build_subdir.resolve())
+
+            with (
+                patch.object(overlay, "ROOT", fake_repo),
+                patch.object(
+                    overlay.subprocess, "run", return_value=_Proc(bypass_meta)
+                ),
+                self.assertRaisesRegex(
+                    ValueError,
+                    r"(?s)patched crates bypassed the overlay.*demo.*version 1\.1\.0.*demo = \{ version = \"=1\.0\.0\"",
+                ),
+            ):
+                overlay.verify_resolution(manifest, out, spec_id="test-spec")
 
 
 if __name__ == "__main__":

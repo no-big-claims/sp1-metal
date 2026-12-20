@@ -1,0 +1,200 @@
+diff --git a/Cargo.toml b/Cargo.toml
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -42,6 +42,9 @@ features = ["serde"]
+ [dependencies.itertools]
+ version = "0.14.0"
+ 
++[dependencies.metal-bn254-poseidon2]
++path = "__SP1_METAL_BN254_POSEIDON2_CRATE__"
++
+ [dependencies.p3-merkle-tree]
+ version = "=0.4.3-succinct"
+ 
+diff --git a/src/p3sync.rs b/src/p3sync.rs
+--- a/src/p3sync.rs
++++ b/src/p3sync.rs
+@@ -1,15 +1,19 @@
+ use std::{
+-    borrow::Borrow, cmp::Reverse, convert::Infallible, mem::ManuallyDrop, ops::Deref, sync::Arc,
++    any::TypeId, borrow::{Borrow, Cow}, cell::RefCell, cmp::Reverse, convert::Infallible,
++    mem::ManuallyDrop, ops::Deref, sync::Arc, time::Instant,
+ };
+ 
+ use itertools::Itertools;
++use metal_bn254_poseidon2::MetalPoseidon2;
+ use p3_merkle_tree::{compress_and_inject, first_digest_layer};
+ use serde::{Deserialize, Serialize};
+ use slop_algebra::{AbstractField, PackedField, PackedValue};
+ use slop_alloc::CpuBackend;
++use slop_bn254::Bn254Fr;
+ use slop_challenger::IopCtx;
+ use slop_commit::Message;
+ use slop_futures::OwnedBorrow;
++use slop_koala_bear::KoalaBear;
+ use slop_matrix::{dense::RowMajorMatrix, Matrix};
+ use slop_symmetric::{CryptographicHasher, PseudoCompressionFunction};
+ use slop_tensor::Tensor;
+@@ -20,8 +24,10 @@ use crate::{ComputeTcsOpenings, MerkleTreeTcsProof, TensorCsProver};
+ impl<P, PW, GC: IopCtx, const DIGEST_ELEMS: usize> TensorCsProver<GC, CpuBackend>
+     for FieldMerkleTreeProver<P, PW, GC, DIGEST_ELEMS>
+ where
+-    P: PackedField<Scalar = GC::F>,
+-    PW: PackedValue,
++    P: PackedField<Scalar = GC::F> + 'static,
++    P::Scalar: 'static,
++    PW: PackedValue + 'static,
++    PW::Value: 'static,
+     GC::Digest: Into<[PW::Value; DIGEST_ELEMS]> + From<[PW::Value; DIGEST_ELEMS]>,
+     GC::Hasher: CryptographicHasher<P::Scalar, [PW::Value; DIGEST_ELEMS]>
+         + CryptographicHasher<P::Scalar, GC::Digest>,
+@@ -101,11 +107,19 @@ where
+             .copied()
+             .collect_vec();
+ 
+-        let mut digest_layers =
+-            vec![first_digest_layer::<P, PW, GC::Hasher, RowMajorMatrix<P::Scalar>, DIGEST_ELEMS>(
+-                &tcs.hasher,
+-                tallest_matrices,
+-            )];
++        let metal_layers = leaves_largest_first
++            .peek()
++            .is_none()
++            .then(|| metal_digest_layers::<P, PW, DIGEST_ELEMS>(&tallest_matrices))
++            .flatten();
++        let mut digest_layers = metal_layers.unwrap_or_else(|| {
++            let first_layer =
++                first_digest_layer::<P, PW, GC::Hasher, RowMajorMatrix<P::Scalar>, DIGEST_ELEMS>(
++                    &tcs.hasher,
++                    tallest_matrices,
++                );
++            vec![first_layer]
++        });
+         loop {
+             let prev_layer = digest_layers.last().unwrap().as_slice();
+             if prev_layer.len() == 1 {
+@@ -170,6 +184,112 @@ where
+     }
+ }
+ 
++thread_local! {
++    static METAL_OUTER_POSEIDON2: RefCell<Option<MetalPoseidon2>> = const { RefCell::new(None) };
++}
++
++fn koalabear_slice_as_raw<S: 'static>(values: &[S]) -> &[u32] {
++    assert_eq!(
++        TypeId::of::<S>(),
++        TypeId::of::<KoalaBear>(),
++        "koalabear_slice_as_raw requires KoalaBear elements",
++    );
++    assert_eq!(std::mem::size_of::<S>(), std::mem::size_of::<u32>());
++    assert_eq!(std::mem::align_of::<S>(), std::mem::align_of::<u32>());
++    // SAFETY: `S` is verified above to be `KoalaBear`, which is a transparent `u32`
++    // Montgomery representation with identical size and alignment.
++    unsafe { std::slice::from_raw_parts(values.as_ptr().cast::<u32>(), values.len()) }
++}
++
++fn flatten_koalabear_rows<'a, S: Clone + Send + Sync + 'static>(
++    matrices: &[&'a RowMajorMatrix<S>],
++) -> (usize, usize, Cow<'a, [u32]>) {
++    let height = matrices[0].height();
++    let width = matrices.iter().map(|matrix| matrix.width).sum::<usize>();
++    if matrices.len() == 1 {
++        let raw = koalabear_slice_as_raw(&matrices[0].values[..height * width]);
++        return (height, width, Cow::Borrowed(raw));
++    }
++    let mut values = Vec::with_capacity(height * width);
++    for row in 0..height {
++        for matrix in matrices {
++            let start = row * matrix.width;
++            let source = koalabear_slice_as_raw(&matrix.values[start..start + matrix.width]);
++            values.extend_from_slice(source);
++        }
++    }
++    (height, width, Cow::Owned(values))
++}
++
++fn metal_digest_layers<P, PW, const DIGEST_ELEMS: usize>(
++    matrices: &[&RowMajorMatrix<P::Scalar>],
++) -> Option<Vec<Vec<[PW::Value; DIGEST_ELEMS]>>>
++where
++    P: PackedField + 'static,
++    P::Scalar: 'static,
++    PW: PackedValue + 'static,
++    PW::Value: 'static,
++{
++    // Inner KoalaBear Merkle trees are proved by `MetalMerkleProver` in
++    // `sp1-hypercube` (using `metal-koalabear-commit`), keeping this
++    // `FieldMerkleTreeProver` KoalaBear path strictly upstream CPU so
++    // `SP1_METAL_MERKLE=check` compares GPU against genuine CPU. Only the
++    // outer BN254 wrap tree (`DIGEST_ELEMS == 1`, `PW::Value == Bn254Fr`) is
++    // intercepted here on Apple Metal.
++    if DIGEST_ELEMS != 1
++        || TypeId::of::<P::Scalar>() != TypeId::of::<KoalaBear>()
++        || TypeId::of::<PW::Value>() != TypeId::of::<Bn254Fr>()
++    {
++        return None;
++    }
++
++    let debug_log = std::env::var("SP1_METAL_DEBUG").as_deref() == Ok("1");
++    let started = Instant::now();
++    let (height, width, values) = flatten_koalabear_rows(matrices);
++    let flattened = started.elapsed();
++
++    let (metal_layers, leaves_elapsed, device_name) = METAL_OUTER_POSEIDON2.with(|slot| {
++        let mut guard = slot.borrow_mut();
++        let gpu = guard.get_or_insert_with(|| {
++            MetalPoseidon2::new().expect("SP1 Metal outer Merkle initialization failed")
++        });
++        let layers = gpu
++            .build_tree_raw(values.as_ref(), height, width)
++            .expect("SP1 Metal outer Merkle tree dispatch failed");
++        let leaves_elapsed = started.elapsed();
++        (layers, leaves_elapsed, gpu.device_name().to_string())
++    });
++
++    let concrete_layers: Vec<Vec<[Bn254Fr; 1]>> = metal_layers
++        .into_iter()
++        .map(|layer| {
++            layer
++                .into_iter()
++                .map(|digest| {
++                    [digest
++                        .to_bn254()
++                        .expect("SP1 Metal outer Merkle produced non-canonical BN254 digest")]
++                })
++                .collect()
++        })
++        .collect();
++    let digest_layers = *(Box::new(concrete_layers) as Box<dyn std::any::Any>)
++        .downcast::<Vec<Vec<[PW::Value; DIGEST_ELEMS]>>>()
++        .expect("verified PW::Value == Bn254Fr and DIGEST_ELEMS == 1");
++    if debug_log {
++        eprintln!(
++            "[sp1-metal] outer Merkle tree height={} width={} flatten={:.3}s leaves={:.3}s total={:.3}s device={}",
++            height,
++            width,
++            flattened.as_secs_f64(),
++            leaves_elapsed.as_secs_f64(),
++            started.elapsed().as_secs_f64(),
++            device_name,
++        );
++    }
++    Some(digest_layers)
++}
++
+ impl<P, PW, GC, const DIGEST_ELEMS: usize> ComputeTcsOpenings<GC, CpuBackend>
+     for FieldMerkleTreeProver<P, PW, GC, DIGEST_ELEMS>
+ where
+@@ -303,4 +423,11 @@ mod tests {
+         )
+         .unwrap();
+     }
++
++    #[test]
++    #[should_panic(expected = "koalabear_slice_as_raw requires KoalaBear elements")]
++    fn flatten_koalabear_rows_rejects_non_koalabear_elements() {
++        let matrix = RowMajorMatrix::new(vec![1u32, 2, 3, 4], 2);
++        let _ = flatten_koalabear_rows(&[&matrix]);
++    }
+ }

@@ -1,0 +1,13 @@
+# Origin: hashberg-io/sp1-metal v1.0.0 (ff254ad2eaa0e5af113c4432fee69a86a5034ba5),
+# crates/vendor/sp1-hypercube/src/logup_gkr/shaders.metal and metal.rs Context (MIT OR Apache-2.0).
+
+[package]
+name = "metal-koalabear-gkr"
+version = "0.1.0"
+edition = "2021"
+description = "Build-time embedded Apple Metal pipelines for KoalaBear LogUp GKR rounds, transitions, first-layer, and folds"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+metal = "0.29"
+metal-core = { path = "../metal-core" }

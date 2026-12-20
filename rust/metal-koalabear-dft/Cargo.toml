@@ -1,0 +1,21 @@
+# Origin: hashberg-io/sp1-metal v1.0.0 (ff254ad2eaa0e5af113c4432fee69a86a5034ba5),
+# crates/vendor/slop-dft/src/metal.rs (MIT OR Apache-2.0).
+
+[package]
+name = "metal-koalabear-dft"
+version = "0.1.0"
+edition = "2021"
+description = "Apple Metal KoalaBear decimation-in-frequency Reed-Solomon DFT for SP1 v6"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+metal = "0.29"
+metal-core = { path = "../metal-core" }
+p3-koala-bear = "=0.4.3-succinct"
+slop-algebra = ">=6.4.0, <=6.5.0"
+
+[dev-dependencies]
+metal-dispatch-hooks = { path = "../../crates/metal-dispatch-hooks" }
+p3-dft = "=0.4.3-succinct"
+p3-matrix = "=0.4.3-succinct"
+slop-koala-bear = ">=6.4.0, <=6.5.0"

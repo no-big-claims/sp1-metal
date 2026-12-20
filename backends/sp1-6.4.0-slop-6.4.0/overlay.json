@@ -1,0 +1,66 @@
+{
+  "schema": "sp1-metal.overlay-spec.v1",
+  "id": "sp1-6.4.0-slop-6.4.0",
+  "sp1_version": "6.4.0",
+  "slop_version": "6.4.0",
+  "target": "aarch64-apple-darwin",
+  "kernel_bindings": {
+    "__SP1_METAL_CORE_CRATE__": "rust/metal-core",
+    "__SP1_METAL_BN254_POSEIDON2_CRATE__": "rust/metal-bn254-poseidon2",
+    "__SP1_METAL_KOALABEAR_AIR_DAG_CRATE__": "rust/metal-koalabear-air-dag",
+    "__SP1_METAL_KOALABEAR_COMMIT_CRATE__": "rust/metal-koalabear-commit",
+    "__SP1_METAL_KOALABEAR_DFT_CRATE__": "rust/metal-koalabear-dft",
+    "__SP1_METAL_KOALABEAR_GKR_CRATE__": "rust/metal-koalabear-gkr",
+    "__SP1_METAL_DISPATCH_HOOKS_CRATE__": "crates/metal-dispatch-hooks"
+  },
+  "patches": [
+    {
+      "package": "sp1-prover",
+      "version": "6.4.0",
+      "upstream_sha256": "a423e8b3d8a6346ef16103e0175e35fa1ca578daa136c4ebd7051a4c9f25b4e5",
+      "patch": "sp1-prover-6.4.0-wrap-pk-cache.patch"
+    },
+    {
+      "package": "sp1-recursion-gnark-ffi",
+      "version": "6.4.0",
+      "upstream_sha256": "e470a218ab7e27fa039ce550e355855a0bad071b563403c2b87696150c2f218e",
+      "patch": "sp1-recursion-gnark-ffi-6.4.0-native-helper.patch"
+    },
+    {
+      "package": "slop-merkle-tree",
+      "version": "6.4.0",
+      "upstream_sha256": "9afe290c55814c02447b1808ef9f5a8cf9cd685d9cc32d0fa52da570a63fbe59",
+      "patch": "slop-merkle-tree-6.4.0-metal.patch"
+    },
+    {
+      "package": "slop-dft",
+      "version": "6.4.0",
+      "upstream_sha256": "cb7f508dd516fa67da538d2efd61fafc70164786953b032d0ce7558288ec8df1",
+      "patch": "slop-dft-6.4.0-metal.patch"
+    },
+    {
+      "package": "slop-multilinear",
+      "version": "6.4.0",
+      "upstream_sha256": "ffdacfe81725b672b35204e5a6a7a6a4d8468950eed71bef6e0c8f31431ca128",
+      "patch": "slop-multilinear-6.4.0-metal.patch"
+    },
+    {
+      "package": "slop-basefold-prover",
+      "version": "6.4.0",
+      "upstream_sha256": "a9322a50315808f06a40271123e6e587750fa2e17715a110b067575afd22ccbb",
+      "patch": "slop-basefold-prover-6.4.0-metal.patch"
+    },
+    {
+      "package": "p3-uni-stark",
+      "version": "0.4.3-succinct",
+      "upstream_sha256": "fc3dfdeba14d8db621c4e52dd63973384ff35f353fd750154ff88397f4ea5adf",
+      "patch": "p3-uni-stark-0.4.3-succinct-preprocessed.patch"
+    },
+    {
+      "package": "sp1-hypercube",
+      "version": "6.4.0",
+      "upstream_sha256": "aab3b0ba307c635c80725243d9a190d509ae9b4d42326de56acd4110e186671c",
+      "patch": "sp1-hypercube-6.4.0-metal.patch"
+    }
+  ]
+}

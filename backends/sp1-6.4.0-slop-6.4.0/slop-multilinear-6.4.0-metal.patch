@@ -1,0 +1,115 @@
+diff --git a/src/restrict.rs b/src/restrict.rs
+--- a/src/restrict.rs
++++ b/src/restrict.rs
+@@ -1,3 +1,5 @@
++// Origin: hashberg-io/sp1-metal v1.0.0 (ff254ad2eaa0e5af113c4432fee69a86a5034ba5),
++// crates/vendor/slop-multilinear/src/restrict.rs (MIT OR Apache-2.0).
+ use rayon::prelude::*;
+ use std::{cmp::max, sync::Arc};
+ 
+@@ -7,6 +9,10 @@ use slop_tensor::Tensor;
+ 
+ use crate::{eval_mle_at_point, num_polynomials, MleEval, Point};
+ 
++/// Below this many cells a fold is cheaper to do on the calling thread than to
++/// hand to rayon. See [`mle_fix_last_variable`].
++const SERIAL_CELLS: usize = 1 << 13;
++
+ /// Fix the last variable of an MLE with generic padding values.
+ pub fn mle_fix_last_variable<F, EF>(
+     mle: &Tensor<F, CpuBackend>,
+@@ -17,6 +23,7 @@ where
+     F: Field,
+     EF: ExtensionField<F>,
+ {
++
+     let num_polynomials = num_polynomials(mle);
+     let num_non_zero_elements_out = mle.sizes()[0].div_ceil(2);
+     let result_size = num_non_zero_elements_out * num_polynomials;
+@@ -32,27 +39,68 @@ where
+         max(num_non_zero_elements_out / num_cpus::get() * num_polynomials, num_polynomials);
+     let mle_chunk_size = 2 * result_chunk_size;
+ 
+-    mle.as_slice()
+-        .chunks(mle_chunk_size)
+-        .zip(result.chunks_mut(result_chunk_size))
+-        .par_bridge()
+-        .for_each(|(mle_chunk, result_chunk)| {
+-            let num_result_rows = result_chunk.len() / num_polynomials;
++    // At the two ends of the interpolation the fold is a choice rather than a
++    // combination: `alpha * (y - x) + x` is `x` at zero and `y` at one. Both
++    // come up constantly -- splitting a layer into its even and odd halves is
++    // exactly a fold at zero and a fold at one -- and taking them as written
++    // costs a multiply and a subtraction per cell to compute a copy.
++    let take_even = alpha.is_zero();
++    let take_odd = alpha.is_one();
++
++    // One chunk of the fold, written into its own slice of the result.
++    let fold_chunk = |mle_chunk: &[F], result_chunk: &mut [EF]| {
++        let num_result_rows = result_chunk.len() / num_polynomials;
+ 
+-            (0..num_result_rows).for_each(|i| {
+-                (0..num_polynomials).for_each(|j| {
+-                    let x = mle_chunk[(2 * i) * num_polynomials + j];
+-                    let y = mle_chunk
+-                        .get((2 * i + 1) * num_polynomials + j)
+-                        .copied()
+-                        .unwrap_or_else(|| padding_values[j]);
+-                    // return alpha * y + (EF::one() - alpha) * x, but in a more efficient
+-                    // way that minimizes extension field
+-                    // multiplications.
+-                    result_chunk[i * num_polynomials + j] = alpha * (y - x) + x;
+-                });
++        (0..num_result_rows).for_each(|i| {
++            (0..num_polynomials).for_each(|j| {
++                let x = mle_chunk[(2 * i) * num_polynomials + j];
++                if take_even {
++                    result_chunk[i * num_polynomials + j] = x.into();
++                    return;
++                }
++                let y = mle_chunk
++                    .get((2 * i + 1) * num_polynomials + j)
++                    .copied()
++                    .unwrap_or_else(|| padding_values[j]);
++                if take_odd {
++                    result_chunk[i * num_polynomials + j] = y.into();
++                    return;
++                }
++                // return alpha * y + (EF::one() - alpha) * x, but in a more efficient
++                // way that minimizes extension field
++                // multiplications.
++                result_chunk[i * num_polynomials + j] = alpha * (y - x) + x;
+             });
+         });
++    };
++
++    // Small folds run on the calling thread.
++    //
++    // Almost every fold in a proof is small: sumcheck halves its polynomial each
++    // round, so the last rounds are a handful of rows, and there are a great
++    // many of them. Measured over the acceptance workload, 98,610 of 102,882
++    // folds were under a thousand cells and they cost 1176 nanoseconds a cell
++    // against 1.72 for the folds that carry the actual work -- seven hundred
++    // times the unit cost, for four percent of the cells.
++    //
++    // That is not the arithmetic. It is what it costs to hand thirty-nine cells
++    // to a work-stealing pool, which is also why two sampling profiles blamed
++    // rayon and could not say who was calling it: rayon really was where the
++    // time went, and the answer was to stop asking it.
++    if result_size < SERIAL_CELLS {
++        mle.as_slice()
++            .chunks(mle_chunk_size)
++            .zip(result.chunks_mut(result_chunk_size))
++            .for_each(|(m, r)| fold_chunk(m, r));
++    } else {
++        // `par_chunks` rather than `chunks(..).par_bridge()`: the bridge pulls a
++        // sequential iterator through a mutex and cannot split, so it pays for
++        // parallelism it does not get.
++        mle.as_slice()
++            .par_chunks(mle_chunk_size)
++            .zip(result.par_chunks_mut(result_chunk_size))
++            .for_each(|(m, r)| fold_chunk(m, r));
++    }
+ 
+     Tensor::from(result).reshape([num_non_zero_elements_out, num_polynomials])
+ }

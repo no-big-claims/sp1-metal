@@ -129,6 +129,7 @@ def verify_resolution(
     spec_id: str = DEFAULT_SPEC,
     locked: bool = False,
     features: str | None = None,
+    cwd: Path | None = None,
 ) -> dict:
     spec, _ = load_spec(spec_id)
     manifest = Path(manifest_path).resolve()
@@ -137,6 +138,12 @@ def verify_resolution(
     overlay_dir = Path(overlay_root).resolve()
     if not overlay_dir.is_dir():
         raise ValueError(f"overlay directory not found: {overlay_dir}")
+    # Cargo discovers `.cargo/config.toml` hierarchically starting from the
+    # working directory, NOT `--manifest-path`. Default to `manifest.parent` so
+    # consumer-local `.cargo/config.toml` overrides are always evaluated.
+    work_dir = Path(cwd).resolve() if cwd is not None else manifest.parent
+    if not work_dir.is_dir():
+        raise ValueError(f"Cargo working directory not found: {work_dir}")
 
     cmd = [
         "cargo",
@@ -150,7 +157,13 @@ def verify_resolution(
         cmd.append("--locked")
     if features:
         cmd.extend(["--features", features])
-    result = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    result = subprocess.run(
+        cmd,
+        cwd=work_dir,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
     if result.returncode != 0:
         raise ValueError(
             f"cargo metadata failed for {manifest}:\n{result.stdout}{result.stderr}"
@@ -209,6 +222,7 @@ def verify_resolution(
         "schema": "sp1-metal.overlay-verification.v1",
         "spec": spec["id"],
         "manifest_path": str(manifest),
+        "cwd": str(work_dir),
         "overlay_root": str(overlay_dir),
         "verified": True,
         "patched_crates": verified_crates,
@@ -369,6 +383,12 @@ def main():
     ver.add_argument("--spec", default=DEFAULT_SPEC)
     ver.add_argument("--overlay", type=Path, required=True)
     ver.add_argument("--manifest-path", type=Path, required=True)
+    ver.add_argument(
+        "--cwd",
+        type=Path,
+        default=None,
+        help="Working directory for cargo metadata (defaults to manifest directory so .cargo/config.toml is respected)",
+    )
     ver.add_argument("--locked", action="store_true")
     ver.add_argument("--features", default=None)
     ver.add_argument("--json", action="store_true")
@@ -398,6 +418,7 @@ def main():
             spec_id=args.spec,
             locked=args.locked,
             features=args.features,
+            cwd=args.cwd,
         )
         if args.json:
             print(json.dumps(report, indent=2))

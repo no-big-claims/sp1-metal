@@ -889,7 +889,7 @@ diff --git a/src/logup_gkr/metal.rs b/src/logup_gkr/metal.rs
 new file mode 100644
 --- /dev/null
 +++ b/src/logup_gkr/metal.rs
-@@ -0,0 +1,2171 @@
+@@ -0,0 +1,2306 @@
 +// SPDX-License-Identifier: MIT OR Apache-2.0
 +// Origin: hashberg-io/sp1-metal v1.0.0 (ff254ad2eaa0e5af113c4432fee69a86a5034ba5),
 +// crates/vendor/sp1-hypercube/src/logup_gkr/metal.rs — hardened by No Big Claims
@@ -1132,7 +1132,7 @@ new file mode 100644
 +        c.borrow().iter().find(|e| e.ptr == ptr && e.len == len).map(|e| e.buffer.clone())
 +    });
 +    if let Some(buffer) = hit {
-+        stats::record_input(Input::Resident, len * 4, 0);
++        stats::record_input(Input::Resident, len, 0);
 +        return buffer;
 +    }
 +    let buffer = upload(words);
@@ -1574,6 +1574,21 @@ new file mode 100644
 +where
 +    EF: slop_algebra::ExtensionField<N>,
 +{
++    assert_eq!(
++        numerators.0.len(),
++        numerators.1.len(),
++        "GKR circuit layer numerator_0/numerator_1 chip count mismatch"
++    );
++    assert_eq!(
++        numerators.0.len(),
++        denominators.0.len(),
++        "GKR circuit layer numerator_0/denominator_0 chip count mismatch"
++    );
++    assert_eq!(
++        numerators.0.len(),
++        denominators.1.len(),
++        "GKR circuit layer numerator_0/denominator_1 chip count mismatch"
++    );
 +    STATS.see_thread();
 +    arena_reset();
 +    let ctx = context();
@@ -1598,16 +1613,46 @@ new file mode 100644
 +        // Skipping the increment misaligns every chip after the first empty one
 +        // and eventually indexes past the end.
 +        let width = n0.num_polynomials();
++        assert_eq!(n1.num_polynomials(), width, "GKR chip numerator_1 width mismatch");
++        assert_eq!(d0.num_polynomials(), width, "GKR chip denominator_0 width mismatch");
++        assert_eq!(d1.num_polynomials(), width, "GKR chip denominator_1 width mismatch");
 +        let offset = interaction_offset;
-+        interaction_offset += width;
++        interaction_offset = interaction_offset
++            .checked_add(width)
++            .expect("GKR interaction offset overflow");
 +        let Some(n0_inner) = chip_inner(n0) else { continue };
 +        let n1_inner = chip_inner(n1).expect("paired numerator");
 +        let d0_inner = chip_inner(d0).expect("paired denominator");
 +        let d1_inner = chip_inner(d1).expect("paired denominator");
 +        let len = n0_inner.guts().as_slice().len();
++        assert_eq!(
++            n1_inner.guts().as_slice().len(),
++            len,
++            "GKR chip numerator_1 length mismatch"
++        );
++        assert_eq!(
++            d0_inner.guts().as_slice().len(),
++            len,
++            "GKR chip denominator_0 length mismatch"
++        );
++        assert_eq!(
++            d1_inner.guts().as_slice().len(),
++            len,
++            "GKR chip denominator_1 length mismatch"
++        );
 +        if width == 0 || len == 0 {
 +            continue;
 +        }
++        assert_eq!(
++            len % width,
++            0,
++            "GKR chip element count {len} is not divisible by width {width}"
++        );
++        assert!(
++            interaction_offset <= eq_interaction.len(),
++            "GKR eq_interaction length {} < required end offset {interaction_offset}",
++            eq_interaction.len()
++        );
 +        let rows = len / width;
 +        let n_pairs = rows.div_ceil(2);
 +        if n_pairs == 0 {
@@ -1640,7 +1685,12 @@ new file mode 100644
 +        // One thread per (row pair, interaction) cell. The grid is capped and
 +        // each thread strides over it, so the host's sum over per-threadgroup
 +        // partials stays bounded however wide the chip is.
-+        let cells = n_pairs * width;
++        let cells = n_pairs.checked_mul(width).expect("GKR chip cell count overflow");
++        u32::try_from(len).expect("GKR chip element count exceeds u32 shader index range");
++        u32::try_from(cells).expect("GKR chip cell count exceeds u32 shader index range");
++        let n_pairs_u32 = u32::try_from(n_pairs).expect("GKR n_pairs exceeds u32");
++        let n_full_u32 = u32::try_from(n_full).expect("GKR n_full exceeds u32");
++        let width_u32 = u32::try_from(width).expect("GKR width exceeds u32");
 +        let groups = cells.div_ceil(THREADS as usize).min(MAX_GROUPS);
 +        let partials = ctx.take_partials(groups);
 +
@@ -1656,8 +1706,7 @@ new file mode 100644
 +            n_full_pairs: u32,
 +            width: u32,
 +        }
-+        let params =
-+            Params { n_pairs: n_pairs as u32, n_full_pairs: n_full as u32, width: width as u32 };
++        let params = Params { n_pairs: n_pairs_u32, n_full_pairs: n_full_u32, width: width_u32 };
 +
 +        let encode_start = std::time::Instant::now();
 +        let cb = *command_buffer.get_or_insert_with(|| queue.new_command_buffer());
@@ -2150,15 +2199,24 @@ new file mode 100644
 +    let ctx = context();
 +    let width = inner.num_polynomials();
 +    let rows = inner.guts().sizes()[0];
++    let in_cells = rows.checked_mul(width).expect("GKR fold input size overflow");
++    assert_eq!(inner.guts().as_slice().len(), in_cells, "GKR fold input length mismatch");
 +    let out_rows = rows.div_ceil(2);
-+    let total = out_rows * width;
++    let total = out_rows.checked_mul(width).expect("GKR fold output size overflow");
 +    if total == 0 {
 +        return mle.fix_last_variable(alpha);
 +    }
++    u32::try_from(in_cells).expect("GKR fold input element count exceeds u32 shader index range");
++    u32::try_from(total).expect("GKR fold output element count exceeds u32 shader index range");
++    let params = FoldParams {
++        out_rows: u32::try_from(out_rows).expect("GKR fold out_rows exceeds u32"),
++        rows: u32::try_from(rows).expect("GKR fold rows exceeds u32"),
++        width: u32::try_from(width).expect("GKR fold width exceeds u32"),
++    };
 +
 +    pooled(|| {
 +    let mut values: Vec<EF> = Vec::with_capacity(total);
-+    let out_bytes = total * std::mem::size_of::<EF>();
++    let out_bytes = total.checked_mul(std::mem::size_of::<EF>()).expect("GKR fold byte size overflow");
 +    // SAFETY: `values` has capacity for `total` elements (`out_bytes` bytes)
 +    // and remains unread until `run_and_record_at` completes below.
 +    let (out_buf, direct) = unsafe {
@@ -2171,9 +2229,6 @@ new file mode 100644
 +    let in_buf = upload_mle(&inner);
 +    let pad_buf = upload(padding_words);
 +    let alpha_words: [u32; 4] = unsafe { std::mem::transmute_copy(&alpha) };
-+
-+    let params =
-+        FoldParams { out_rows: out_rows as u32, rows: rows as u32, width: width as u32 };
 +
 +    let queue = ctx.queue();
 +    let cb = queue.new_command_buffer();
@@ -2304,13 +2359,17 @@ new file mode 100644
 +    let ctx = context();
 +    let width = inner.num_polynomials();
 +    let rows = inner.guts().sizes()[0];
++    let in_cells = rows.checked_mul(width).expect("GKR layer fold input size overflow");
++    assert_eq!(inner.guts().as_slice().len(), in_cells, "GKR layer fold input length mismatch");
 +    let out_rows = rows.div_ceil(2);
-+    let total = out_rows * width;
++    let total = out_rows.checked_mul(width).expect("GKR layer fold output size overflow");
 +    if total == 0 {
 +        return Fold::Done(mle.fix_last_variable(alpha));
 +    }
++    u32::try_from(in_cells).expect("GKR layer fold input element count exceeds u32 shader index range");
++    u32::try_from(total).expect("GKR layer fold output element count exceeds u32 shader index range");
 +    let mut values: Vec<EF> = Vec::with_capacity(total);
-+    let out_bytes = total * std::mem::size_of::<EF>();
++    let out_bytes = total.checked_mul(std::mem::size_of::<EF>()).expect("GKR layer fold byte size overflow");
 +    // SAFETY: `values` has capacity for `total` elements (`out_bytes` bytes)
 +    // and stays at len 0 until the batch command buffer completes.
 +    let (out_buf, direct) = unsafe {
@@ -2321,8 +2380,11 @@ new file mode 100644
 +    }
 +    let in_buf = upload_mle(&inner);
 +    let alpha_words: [u32; 4] = unsafe { std::mem::transmute_copy(&alpha) };
-+    let params =
-+        FoldParams { out_rows: out_rows as u32, rows: rows as u32, width: width as u32 };
++    let params = FoldParams {
++        out_rows: u32::try_from(out_rows).expect("GKR layer fold out_rows exceeds u32"),
++        rows: u32::try_from(rows).expect("GKR layer fold rows exceeds u32"),
++        width: u32::try_from(width).expect("GKR layer fold width exceeds u32"),
++    };
 +    let cb = *command_buffer.get_or_insert_with(|| queue.new_command_buffer());
 +    let enc = cb.new_compute_command_encoder();
 +    enc.set_compute_pipeline_state(pso);
@@ -2534,6 +2596,13 @@ new file mode 100644
 +    if d0.len() != expected_in || d1.len() != expected_in {
 +        return None;
 +    }
++    u32::try_from(expected_in).expect("GKR transition input element count exceeds u32 shader index range");
++    u32::try_from(total).expect("GKR transition output element count exceeds u32 shader index range");
++    let params = TransitionParams {
++        out_rows: u32::try_from(out_rows).expect("GKR transition out_rows exceeds u32"),
++        rows: u32::try_from(rows).expect("GKR transition rows exceeds u32"),
++        width: u32::try_from(width).expect("GKR transition width exceeds u32"),
++    };
 +    let ctx = context();
 +    let cb = *command_buffer.get_or_insert_with(|| queue.new_command_buffer());
 +    let out = pooled(|| {
@@ -2549,11 +2618,6 @@ new file mode 100644
 +            upload(as_words(n1)),
 +            upload(as_words(d1)),
 +        ];
-+        let params = TransitionParams {
-+            out_rows: out_rows as u32,
-+            rows: rows as u32,
-+            width: width as u32,
-+        };
 +        let enc = cb.new_compute_command_encoder();
 +        enc.set_compute_pipeline_state(if base {
 +            &ctx.transition_base
@@ -2806,6 +2870,13 @@ new file mode 100644
 +    if main.len() < min_main || prep.len() < min_prep {
 +        return false;
 +    }
++    u32::try_from(total).expect("GKR first_layer output element count exceeds u32 shader index range");
++    u32::try_from(min_main).expect("GKR first_layer main trace size exceeds u32 shader index range");
++    u32::try_from(min_prep).expect("GKR first_layer prep trace size exceeds u32 shader index range");
++    let rows_u32 = u32::try_from(rows).expect("GKR first_layer rows exceeds u32");
++    let n_u32 = u32::try_from(n).expect("GKR first_layer num_interactions exceeds u32");
++    let main_w_u32 = u32::try_from(main_width).expect("GKR first_layer main_width exceeds u32");
++    let prep_w_u32 = u32::try_from(prep_width).expect("GKR first_layer prep_width exceeds u32");
 +    let _phase = stats::enter(stats::Phase::Gkr);
 +    let tables = FirstLayerTables::build(interactions);
 +
@@ -2850,10 +2921,10 @@ new file mode 100644
 +            prep_width: u32,
 +        }
 +        let params = Params {
-+            rows: rows as u32,
-+            num_interactions: n as u32,
-+            main_width: main_width as u32,
-+            prep_width: prep_width as u32,
++            rows: rows_u32,
++            num_interactions: n_u32,
++            main_width: main_w_u32,
++            prep_width: prep_w_u32,
 +        };
 +        let alpha_words: [u32; 4] = unsafe { std::mem::transmute_copy(&alpha) };
 +
@@ -2970,49 +3041,107 @@ new file mode 100644
 +    if !batch_on_gpu() && !batch_check() {
 +        return None;
 +    }
-+    let total_cells: usize = small.iter().map(|c| c.n_pairs * c.width).sum();
-+    if small.is_empty() || total_cells * 2 < min_layer_entries() {
++    let mut total_cells: usize = 0;
++    let mut total_len: usize = 0;
++    for chip in small {
++        let chip_cells = chip
++            .n_pairs
++            .checked_mul(chip.width)
++            .expect("GKR small-batch chip cell count overflow");
++        total_cells = total_cells
++            .checked_add(chip_cells)
++            .expect("GKR small-batch total_cells overflow");
++        total_len = total_len
++            .checked_add(chip.len)
++            .expect("GKR small-batch total_len overflow");
++    }
++    if small.is_empty() || total_cells.saturating_mul(2) < min_layer_entries() {
 +        return None;
 +    }
-+    let total_len: usize = small.iter().map(|c| c.len).sum();
-+    let num_size = if base { 4 } else { 16 };
++    let n_chips_u32 = u32::try_from(small.len()).expect("GKR small-batch chip count exceeds u32");
++    let total_cells_u32 =
++        u32::try_from(total_cells).expect("GKR small-batch total_cells exceeds u32 shader index range");
++    u32::try_from(total_len).expect("GKR small-batch total_len exceeds u32 shader index range");
 +
-+    let b_n0 = arena_or_alloc(&ctx.device, total_len * num_size);
-+    let b_n1 = arena_or_alloc(&ctx.device, total_len * num_size);
-+    let b_d0 = arena_or_alloc(&ctx.device, total_len * 16);
-+    let b_d1 = arena_or_alloc(&ctx.device, total_len * 16);
++    let num_size = if base { 4 } else { 16 };
++    let num_buf_bytes = total_len.checked_mul(num_size).expect("GKR small-batch numerator byte size overflow");
++    let den_buf_bytes = total_len.checked_mul(16).expect("GKR small-batch denominator byte size overflow");
++
++    let b_n0 = arena_or_alloc(&ctx.device, num_buf_bytes);
++    let b_n1 = arena_or_alloc(&ctx.device, num_buf_bytes);
++    let b_d0 = arena_or_alloc(&ctx.device, den_buf_bytes);
++    let b_d1 = arena_or_alloc(&ctx.device, den_buf_bytes);
 +
 +    let mut descs = Vec::with_capacity(small.len());
 +    let (mut cells, mut off) = (0usize, 0usize);
 +    for chip in small {
++        assert!(
++            chip.eqi_off
++                .checked_add(chip.width)
++                .is_some_and(|end| end <= eq_interaction.len()),
++            "GKR small-batch eq_interaction slice out of bounds"
++        );
++        assert!(
++            chip.n_pairs
++                .checked_mul(2)
++                .is_some_and(|end| end <= eq_row.len()),
++            "GKR small-batch eq_row slice out of bounds"
++        );
++        let next_off = off
++            .checked_add(chip.len)
++            .expect("GKR small-batch element offset overflow");
++        assert!(
++            next_off <= total_len,
++            "GKR small-batch staged element offset {next_off} exceeds total_len {total_len}"
++        );
 +        descs.push(ChipDesc {
-+            cells_before: cells as u32,
-+            data_off: off as u32,
-+            eqi_off: chip.eqi_off as u32,
-+            width: chip.width as u32,
-+            n_pairs: chip.n_pairs as u32,
-+            n_full: chip.n_full as u32,
++            cells_before: u32::try_from(cells).expect("GKR small-batch cells_before exceeds u32"),
++            data_off: u32::try_from(off).expect("GKR small-batch data_off exceeds u32"),
++            eqi_off: u32::try_from(chip.eqi_off).expect("GKR small-batch eqi_off exceeds u32"),
++            width: u32::try_from(chip.width).expect("GKR small-batch width exceeds u32"),
++            n_pairs: u32::try_from(chip.n_pairs).expect("GKR small-batch n_pairs exceeds u32"),
++            n_full: u32::try_from(chip.n_full).expect("GKR small-batch n_full exceeds u32"),
 +        });
-+        for (buffer, bytes, elem) in [
-+            (&b_n0, as_words(chip.n0.guts().as_slice()), num_size),
-+            (&b_n1, as_words(chip.n1.guts().as_slice()), num_size),
-+            (&b_d0, as_words(chip.d0.guts().as_slice()), 16),
-+            (&b_d1, as_words(chip.d1.guts().as_slice()), 16),
++        for (label, buffer, bytes, elem) in [
++            ("numerator_0", &b_n0, as_words(chip.n0.guts().as_slice()), num_size),
++            ("numerator_1", &b_n1, as_words(chip.n1.guts().as_slice()), num_size),
++            ("denominator_0", &b_d0, as_words(chip.d0.guts().as_slice()), 16),
++            ("denominator_1", &b_d1, as_words(chip.d1.guts().as_slice()), 16),
 +        ] {
-+            debug_assert_eq!(bytes.len(), chip.len * elem);
-+            // SAFETY: the staging buffer was made with room for every chip's
-+            // elements, and shared storage is host-writable.
++            let expected_bytes = chip
++                .len
++                .checked_mul(elem)
++                .expect("GKR small-batch chip byte size overflow");
++            assert_eq!(
++                bytes.len(),
++                expected_bytes,
++                "GKR small-batch {label} byte length {} != expected {expected_bytes}",
++                bytes.len()
++            );
++            let dst_off = off
++                .checked_mul(elem)
++                .expect("GKR small-batch buffer byte offset overflow");
++            let dst_end = dst_off
++                .checked_add(bytes.len())
++                .expect("GKR small-batch buffer byte end overflow");
++            assert!(
++                (dst_end as u64) <= buffer.length(),
++                "GKR small-batch {label} copy end {dst_end} exceeds buffer length {}",
++                buffer.length()
++            );
++            // SAFETY: `dst_end <= buffer.length()` and `bytes.len() == expected_bytes`
++            // are unconditionally verified above, and shared storage is host-writable.
 +            unsafe {
 +                std::ptr::copy_nonoverlapping(
 +                    bytes.as_ptr(),
-+                    buffer.contents().cast::<u8>().add(off * elem),
++                    buffer.contents().cast::<u8>().add(dst_off),
 +                    bytes.len(),
 +                );
 +            }
 +        }
 +        stats::record_input(Input::Copied, chip.len * (2 * num_size + 32), 0);
 +        cells += chip.n_pairs * chip.width;
-+        off += chip.len;
++        off = next_off;
 +    }
 +
 +    // The descriptors are staged rather than borrowed: this function returns
@@ -3021,7 +3150,13 @@ new file mode 100644
 +    // caller's and outlive the dispatch, so those can be taken where they lie.
 +    let desc_bytes = as_words(&descs);
 +    let b_desc = arena_or_alloc(&ctx.device, desc_bytes.len());
-+    // SAFETY: the staging buffer was made with at least this many bytes, and
++    assert!(
++        (desc_bytes.len() as u64) <= b_desc.length(),
++        "GKR small-batch descriptor byte length {} exceeds buffer length {}",
++        desc_bytes.len(),
++        b_desc.length()
++    );
++    // SAFETY: `desc_bytes.len() <= b_desc.length()` is verified above, and
 +    // shared storage is host-writable.
 +    unsafe {
 +        std::ptr::copy_nonoverlapping(
@@ -3039,7 +3174,7 @@ new file mode 100644
 +        n_chips: u32,
 +        total_cells: u32,
 +    }
-+    let params = BatchParams { n_chips: small.len() as u32, total_cells: total_cells as u32 };
++    let params = BatchParams { n_chips: n_chips_u32, total_cells: total_cells_u32 };
 +    let groups = total_cells.div_ceil(THREADS as usize).min(MAX_GROUPS);
 +    let partials = ctx.take_partials(groups);
 +

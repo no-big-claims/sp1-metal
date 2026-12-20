@@ -231,8 +231,62 @@ fn sp1_640_gpu_evidence_regression_prevents_false_hooks() {
         8
     );
 
+    // 3) A consumer-local `.cargo/config.toml` that redirects a patched crate outside
+    //    the overlay must be caught even when `overlay verify` is invoked from another CWD.
+    let cfg_override_dir = run_root.join("minimal-config-override");
+    fs::create_dir_all(cfg_override_dir.join("src")).expect("create cfg_override src");
+    fs::create_dir_all(cfg_override_dir.join(".cargo")).expect("create cfg_override .cargo");
+    fs::write(cfg_override_dir.join("src/main.rs"), "fn main() {}\n")
+        .expect("write cfg_override main");
+    let rogue_dft = cfg_override_dir.join("rogue-slop-dft");
+    copy_dir_filtered(&overlay_dir.join("slop-dft-6.4.0"), &rogue_dft);
+    fs::write(
+        cfg_override_dir.join("Cargo.toml"),
+        format!(
+            "[workspace]\n\n[package]\nname = \"minimal-config-override\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\n{cargo_pins}{cargo_patches}"
+        ),
+    )
+    .expect("write cfg_override Cargo.toml");
+    fs::write(
+        cfg_override_dir.join(".cargo/config.toml"),
+        format!(
+            "[patch.crates-io]\nslop-dft = {{ path = {} }}\n",
+            serde_json::to_string(rogue_dft.to_str().unwrap()).unwrap()
+        ),
+    )
+    .expect("write cfg_override .cargo/config.toml");
+    let cfg_verify = Command::new(cli)
+        .current_dir(&repo)
+        .args([
+            "overlay",
+            "verify",
+            "--repo-root",
+            repo.to_str().unwrap(),
+            "--spec",
+            OVERLAY_SPEC,
+            "--overlay",
+            overlay_dir.to_str().unwrap(),
+            "--manifest-path",
+            cfg_override_dir.join("Cargo.toml").to_str().unwrap(),
+        ])
+        .env("SP1_METAL_PYTHON", python_bin())
+        .env("PATH", &path)
+        .output()
+        .expect("run overlay verify on .cargo/config.toml override");
+    assert!(
+        !cfg_verify.status.success(),
+        "overlay verify must catch consumer .cargo/config.toml overriding slop-dft even when run from another directory"
+    );
+    let cfg_err = String::from_utf8_lossy(&cfg_verify.stderr);
+    assert!(
+        cfg_err.contains("slop-dft") && cfg_err.contains("rogue-slop-dft"),
+        "expected .cargo/config.toml override diagnostic mentioning slop-dft and rogue-slop-dft, got:\n{cfg_err}"
+    );
+
     let hooks_crate = fs::canonicalize(overlay_dir.join("backend/crates/metal-dispatch-hooks"))
         .expect("canonicalize metal-dispatch-hooks");
+    let core_crate = fs::canonicalize(overlay_dir.join("backend/rust/metal-core"))
+        .expect("canonicalize metal-core");
     let dft_crate = fs::canonicalize(overlay_dir.join("backend/rust/metal-koalabear-dft"))
         .expect("canonicalize metal-koalabear-dft");
     let commit_crate = fs::canonicalize(overlay_dir.join("backend/rust/metal-koalabear-commit"))
@@ -253,6 +307,7 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
+metal-core = {{ path = {core} }}
 metal-dispatch-hooks = {{ path = {hooks} }}
 metal-koalabear-dft = {{ path = {dft} }}
 metal-koalabear-commit = {{ path = {commit} }}
@@ -270,6 +325,7 @@ sp1-hypercube = {{ version = "=6.4.0", default-features = false }}
 path = "lru-compat"
 {patches}
 "#,
+        core = serde_json::to_string(core_crate.to_str().unwrap()).unwrap(),
         hooks = serde_json::to_string(hooks_crate.to_str().unwrap()).unwrap(),
         dft = serde_json::to_string(dft_crate.to_str().unwrap()).unwrap(),
         commit = serde_json::to_string(commit_crate.to_str().unwrap()).unwrap(),
@@ -341,10 +397,17 @@ fn main() {
     );
     let alpha = EF::from_canonical_u32(5);
     let expected_n = big_n.fix_last_variable(alpha);
+    metal_core::stats::reset();
     let (gpu_n0, _, _, _) = <MetalRoundOps as LogupRoundOps<BaseField, EF>>::fix_layer(
         (&[big_n.clone()], &[big_n]),
         (&[big_d.clone()], &[big_d]),
         alpha,
+    );
+    let gkr_stats = metal_core::stats::totals(metal_core::stats::Phase::Gkr);
+    let expected_resident_bytes = (n_rows * 4 + n_rows * 16) as u64;
+    assert_eq!(
+        gkr_stats.in_resident, expected_resident_bytes,
+        "GKR cached residency bytes must equal exact reused byte size ({expected_resident_bytes}), not 4x"
     );
     let got = take();
     assert!(
@@ -418,6 +481,43 @@ fn main() {
         gpu_evals, expected_evals,
         "singleton 64-entry Metal GKR round disagreed with CPU"
     );
+
+    // 3b. Release-mode buffer safety: mismatched GKR chip lengths must panic cleanly
+    // instead of performing an out-of-bounds copy in `stage_small_batch`.
+    let oversized_n1 = {
+        let vals: Vec<BaseField> = (0..(s_rows * 2) * s_width)
+            .map(|i| BaseField::from_canonical_usize((i % 19) + 1))
+            .collect();
+        PaddedMle::padded_with_zeros(
+            Arc::new(Mle::new(Tensor::from(vals).reshape([s_rows * 2, s_width]))),
+            5,
+        )
+    };
+    let mismatched_poly = LogupRoundPolynomial::<BaseField, EF, MetalRoundOps> {
+        layer: PolynomialLayer::CircuitLayer(LogUpGkrCpuLayer {
+            numerator_0: vec![mk_base(1)],
+            denominator_0: vec![mk_ext(3)],
+            numerator_1: vec![oversized_n1],
+            denominator_1: vec![mk_ext(7)],
+            num_row_variables: 4,
+            num_interaction_variables: 2,
+        }),
+        eq_row: singleton_poly.eq_row.clone(),
+        eq_interaction: singleton_poly.eq_interaction.clone(),
+        eq_adjustment: EF::one(),
+        padding_adjustment: EF::one(),
+        lambda: EF::from_canonical_u32(13),
+        point: Point::from(vec![EF::from_canonical_u32(7); 6]),
+        ops: PhantomData,
+    };
+    let mismatch_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        <MetalRoundOps as LogupRoundOps<BaseField, EF>>::round_evals(&mismatched_poly)
+    }));
+    assert!(
+        mismatch_res.is_err(),
+        "mismatched GKR numerator_1 length must panic unconditionally in release builds"
+    );
+    let _ = take();
 
     // 4. Negative + positive control: standalone DFT must emit `dft` and ZERO `inner-merkle`.
     let src = vec![BaseField::one(); 256 * 128];

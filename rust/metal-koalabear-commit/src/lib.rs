@@ -116,33 +116,21 @@ fn upload(device: &Device, words: &[u32]) -> Buffer {
     }
 }
 
-/// Builds every digest layer of the KoalaBear Poseidon2 Merkle tree in one
-/// Metal command buffer submission.
-///
-/// Returns `None` only for degenerate empty inputs (`rows == 0`, no tensors, or
-/// zero total width). Panics if any tensor slice length disagrees with
-/// `rows * width` or overflows `u32` kernel parameters. For all valid non-empty
-/// inputs, Metal execution is mandatory and panics immediately if the GPU or
-/// dispatch observer fails.
-#[must_use]
-pub fn digest_layers(tensors: &[(&[u32], usize)], rows: usize) -> Option<Vec<Vec<[u32; 8]>>> {
-    if rows == 0 || tensors.is_empty() {
+/// Validates aggregate dimensions against the 32-bit `uint` element indexing used
+/// by `merkle_gather`, `merkle_leaves`, and `merkle_compress`.
+fn validate_tree_bounds(widths: &[usize], rows: usize) -> Option<(usize, usize, usize, usize)> {
+    if rows == 0 || widths.is_empty() {
         return None;
     }
     let mut total_width: usize = 0;
-    for (idx, (words, width)) in tensors.iter().enumerate() {
+    for &width in widths {
         let expected = rows
-            .checked_mul(*width)
+            .checked_mul(width)
             .expect("merkle tensor element count overflow");
-        assert_eq!(
-            words.len(),
-            expected,
-            "merkle tensor {idx} word count {} != rows({rows}) * width({width})",
-            words.len()
-        );
-        u32::try_from(expected).expect("merkle tensor element count exceeds u32");
+        u32::try_from(expected)
+            .expect("merkle tensor element count exceeds u32 shader index range");
         total_width = total_width
-            .checked_add(*width)
+            .checked_add(width)
             .expect("merkle total width overflow");
     }
     if total_width == 0 {
@@ -151,14 +139,61 @@ pub fn digest_layers(tensors: &[(&[u32], usize)], rows: usize) -> Option<Vec<Vec
     let padded = rows
         .checked_next_power_of_two()
         .expect("merkle padded height overflow");
-    u32::try_from(rows).expect("merkle rows exceeds u32");
-    u32::try_from(total_width).expect("merkle total width exceeds u32");
+    u32::try_from(rows).expect("merkle rows exceeds u32 shader index range");
+    u32::try_from(total_width).expect("merkle total width exceeds u32 shader index range");
+    u32::try_from(padded).expect("merkle padded height exceeds u32 shader index range");
+    // `merkle_leaves` writes `digests[gid * 8u + i]` and `merkle_compress` reads
+    // `children[(2u * gid + 1u) * 8u + i]` in 32-bit `uint`, requiring `padded * 8 <= u32::MAX`.
+    let padded_digest_words = padded
+        .checked_mul(8)
+        .expect("merkle digest layer word count overflow");
+    u32::try_from(padded_digest_words)
+        .expect("merkle digest layer word count exceeds u32 shader index range");
+    // `merkle_gather` writes `dst[r * dst_width + col_offset + c]` and
+    // `merkle_leaves` reads `rows + gid * width` in 32-bit `uint`, requiring
+    // `rows * total_width <= u32::MAX`.
     let total_cells = rows
         .checked_mul(total_width)
         .expect("merkle total cells overflow");
+    u32::try_from(total_cells)
+        .expect("merkle aggregate element count exceeds u32 shader index range");
     let gathered_bytes = total_cells
         .checked_mul(std::mem::size_of::<u32>())
         .expect("merkle gathered byte size overflow");
+    Some((total_width, padded, total_cells, gathered_bytes))
+}
+
+/// Builds every digest layer of the KoalaBear Poseidon2 Merkle tree in one
+/// Metal command buffer submission.
+///
+/// Returns `None` only for degenerate empty inputs (`rows == 0`, no tensors, or
+/// zero total width). Panics if any tensor slice length disagrees with
+/// `rows * width` or if per-tensor, aggregate cell, or digest-layer indices
+/// exceed the 32-bit `uint` shader range. For all valid non-empty inputs, Metal
+/// execution is mandatory and panics immediately if the GPU or dispatch
+/// observer fails.
+#[must_use]
+pub fn digest_layers(tensors: &[(&[u32], usize)], rows: usize) -> Option<Vec<Vec<[u32; 8]>>> {
+    if rows == 0 || tensors.is_empty() {
+        return None;
+    }
+    let widths: Vec<usize> = tensors
+        .iter()
+        .enumerate()
+        .map(|(idx, (words, width))| {
+            let expected = rows
+                .checked_mul(*width)
+                .expect("merkle tensor element count overflow");
+            assert_eq!(
+                words.len(),
+                expected,
+                "merkle tensor {idx} word count {} != rows({rows}) * width({width})",
+                words.len()
+            );
+            *width
+        })
+        .collect();
+    let (total_width, padded, _total_cells, gathered_bytes) = validate_tree_bounds(&widths, rows)?;
 
     metal::objc::rc::autoreleasepool(|| {
         let ctx = context();
@@ -417,5 +452,19 @@ mod tests {
     fn rejects_mismatched_tensor_length_before_gpu_upload() {
         let short = vec![0u32; 10];
         let _ = digest_layers(&[(&short, 8)], 4);
+    }
+
+    #[test]
+    #[should_panic(expected = "merkle aggregate element count exceeds u32 shader index range")]
+    fn rejects_aggregate_cells_exceeding_u32_shader_index_range() {
+        // Each tensor is 2^31 < u32::MAX elements, but their combined matrix is 2^32 > u32::MAX.
+        let _ = validate_tree_bounds(&[2048, 2048], 1usize << 20);
+    }
+
+    #[test]
+    #[should_panic(expected = "merkle digest layer word count exceeds u32 shader index range")]
+    fn rejects_padded_digest_indices_exceeding_u32_shader_index_range() {
+        // rows = (1<<29) + 1 -> padded = 1<<30 -> padded * 8 = 1<<33 > u32::MAX.
+        let _ = validate_tree_bounds(&[1], (1usize << 29) + 1);
     }
 }

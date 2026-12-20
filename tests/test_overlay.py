@@ -469,11 +469,29 @@ class OverlayTests(unittest.TestCase):
 
             with (
                 patch.object(overlay, "ROOT", fake_repo),
-                patch.object(overlay.subprocess, "run", return_value=_Proc(ok_meta)),
+                patch.object(
+                    overlay.subprocess, "run", return_value=_Proc(ok_meta)
+                ) as run_ok,
             ):
                 report = overlay.verify_resolution(manifest, out, spec_id="test-spec")
             self.assertTrue(report["verified"])
             self.assertIn("demo", report["patched_crates"])
+            self.assertEqual(report["cwd"], str(manifest.parent.resolve()))
+            self.assertEqual(run_ok.call_args.kwargs["cwd"], manifest.parent.resolve())
+
+            build_subdir = manifest.parent / "subdir"
+            build_subdir.mkdir()
+            with (
+                patch.object(overlay, "ROOT", fake_repo),
+                patch.object(
+                    overlay.subprocess, "run", return_value=_Proc(ok_meta)
+                ) as run_cwd,
+            ):
+                report_cwd = overlay.verify_resolution(
+                    manifest, out, spec_id="test-spec", cwd=build_subdir
+                )
+            self.assertEqual(report_cwd["cwd"], str(build_subdir.resolve()))
+            self.assertEqual(run_cwd.call_args.kwargs["cwd"], build_subdir.resolve())
 
             with (
                 patch.object(overlay, "ROOT", fake_repo),

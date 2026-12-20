@@ -487,7 +487,7 @@ fn print_overlay_help() {
     println!();
     println!("Usage:");
     println!("  {cli} overlay prepare --repo-root <sp1-metal checkout> --out <dir> [--spec sp1-6.2.2-slop-6.5.0|sp1-6.4.0-slop-6.4.0] [--cache <crate-archives>] [--offline] [--emit-pins] [--emit-receipt] [--json]");
-    println!("  {cli} overlay verify --repo-root <sp1-metal checkout> --overlay <dir> --manifest-path <Cargo.toml> [--spec sp1-6.2.2-slop-6.5.0|sp1-6.4.0-slop-6.4.0] [--locked] [--features <list>] [--json]");
+    println!("  {cli} overlay verify --repo-root <sp1-metal checkout> --overlay <dir> --manifest-path <Cargo.toml> [--spec sp1-6.2.2-slop-6.5.0|sp1-6.4.0-slop-6.4.0] [--cwd <dir>] [--locked] [--features <list>] [--json]");
 }
 
 fn print_gnark_cli_build_helper_help() {

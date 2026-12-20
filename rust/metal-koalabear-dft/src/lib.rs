@@ -225,14 +225,36 @@ fn eligible<F: TwoAdicField>(
     if dim != 0 || !bit_reversed || shift != F::one() {
         return false;
     }
-    log_blowup >= 1 && rows >= 2 && rows.is_power_of_two() && cols > 0 && rows * cols >= MIN_CELLS
+    log_blowup >= 1
+        && rows >= 2
+        && rows.is_power_of_two()
+        && cols > 0
+        && rows
+            .checked_mul(cols)
+            .is_some_and(|cells| cells >= MIN_CELLS)
+}
+
+/// Validates input/output sizes against the 32-bit `uint` element indexing used
+/// by `dif_spread`, `dif_stage`, `dif_stage4`, and `dif_tail`.
+fn validate_dft_bounds(rows: usize, cols: usize, log_blowup: usize) -> (usize, usize, usize) {
+    let src_cells = rows.checked_mul(cols).expect("DFT input size overflow");
+    let blowup_u32 = u32::try_from(log_blowup).expect("DFT log_blowup overflow");
+    assert!(blowup_u32 < 32, "DFT log_blowup exceeds u32 shift range");
+    let n = rows
+        .checked_shl(blowup_u32)
+        .expect("DFT codeword height overflow");
+    let total = n.checked_mul(cols).expect("DFT codeword size overflow");
+    u32::try_from(n).expect("DFT codeword height exceeds u32 shader index range");
+    u32::try_from(cols).expect("DFT column count exceeds u32 shader index range");
+    u32::try_from(total).expect("DFT codeword element count exceeds u32 shader index range");
+    (src_cells, n, total)
 }
 
 /// Runs the encode on the GPU, writing `((rows << log_blowup) * cols)` elements into `dst_ptr`.
 ///
 /// Returns `false` only for unsupported shapes/fields or below `MIN_CELLS`. For all
-/// eligible KoalaBear transforms, Metal execution is mandatory and panics on GPU or
-/// dispatch-observer failure.
+/// eligible KoalaBear transforms, Metal execution is mandatory and panics on GPU,
+/// shader 32-bit index overflow, or dispatch-observer failure.
 ///
 /// # Safety
 /// `dst_ptr` must point to uniquely borrowed writable memory with room for at least
@@ -255,13 +277,8 @@ pub unsafe fn coset_dft_into_raw<F: TwoAdicField>(
             return false;
         }
         let ctx = context();
-        let src_cells = rows.checked_mul(cols).expect("DFT input size overflow");
+        let (src_cells, n, total) = validate_dft_bounds(rows, cols, log_blowup);
         assert_eq!(src.len(), src_cells, "source length mismatch");
-        let n = rows
-            .checked_shl(u32::try_from(log_blowup).expect("log_blowup overflow"))
-            .expect("DFT codeword height overflow");
-        let total = n.checked_mul(cols).expect("DFT codeword size overflow");
-        u32::try_from(cols).expect("DFT column count exceeds u32");
         assert!(dst_cap >= total, "destination has no room for the codeword");
         let _phase = stats::enter(Phase::Commit);
 
@@ -444,5 +461,31 @@ mod tests {
             stages.lock().unwrap().is_empty(),
             "declined DFT must emit zero dispatch hooks"
         );
+    }
+
+    #[test]
+    #[should_panic(expected = "DFT codeword element count exceeds u32 shader index range")]
+    fn rejects_codeword_exceeding_u32_shader_index_range() {
+        // rows = 1<<20, log_blowup = 2 -> n = 1<<22; cols = 1024 -> total = 1<<32 > u32::MAX.
+        let _ = validate_dft_bounds(1usize << 20, 1024, 2);
+    }
+
+    #[test]
+    #[should_panic(expected = "DFT codeword height exceeds u32 shader index range")]
+    fn rejects_codeword_height_exceeding_u32_shader_index_range() {
+        // rows = 1<<31, log_blowup = 1 -> n = 1<<32 > u32::MAX.
+        let _ = validate_dft_bounds(1usize << 31, 1, 1);
+    }
+
+    #[test]
+    fn eligible_handles_multiplication_overflow_without_panicking() {
+        assert!(!eligible(
+            1usize << 40,
+            1usize << 30,
+            KoalaBear::one(),
+            2,
+            true,
+            0
+        ));
     }
 }

@@ -81,8 +81,10 @@ the exact `=version` `[dependencies]` pins).
 >   --manifest-path /path/to/Cargo.toml
 > ```
 >
-> `overlay verify` inspects `cargo metadata` and fails closed if any patched
-> crate resolved to crates.io instead of the local overlay.
+> `overlay verify` inspects `cargo metadata` from the consumer's manifest
+> directory (or an explicit `--cwd <build-dir>`) so hierarchical
+> `.cargo/config.toml` overrides are evaluated identically to `cargo build`,
+> and fails closed if any patched crate resolved outside the local overlay.
 
 Pass `--emit-receipt` to also hash the generated overlay tree and write an
 `overlay.json` build receipt (`sp1-metal.overlay.v3`) recording the upstream

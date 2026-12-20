@@ -11,14 +11,16 @@ semantics:
   patches pairing the No Big Claims outer Groth16 & integrity stack (upgraded to
   single-submission whole-tree outer BN254 Merkle, wrap-PK cache, native Gnark
   Metal helper, mandatory GPU execution with zero `SP1_METAL_*` env toggles,
-  strict `MTLCommandBufferStatus` + `NSError` checks, and `metal-dispatch-hooks`
-  telemetry) with a hardened Hashberg `v1.0.0` inner Metal engine (`metal-core`,
-  GPU Reed–Solomon DFT, single-submission inner KoalaBear Merkle, batched
-  LogUp/GKR + GPU first-layer/transitions/folds, CPU multilinear/basefold
-  speedups, `p3-uni-stark` preprocessed-column fix) and a build-time embedded
+  strict `MTLCommandBufferStatus` + `NSError` checks, empty-submission
+  rejection, and six-stage `metal-dispatch-hooks` telemetry) with a hardened
+  Hashberg `v1.0.0` inner Metal engine (`metal-core`, GPU Reed–Solomon DFT,
+  single-submission inner KoalaBear Merkle, batched LogUp/GKR + GPU
+  first-layer/transitions/folds, CPU multilinear/basefold speedups,
+  `p3-uni-stark` preprocessed-column fix) and a build-time embedded
   register-allocated Metal DAG AIR evaluator (`rust/metal-koalabear-air-dag`)
   covering all 268 SP1 6.4.0 chip variants with zero runtime shader compilation
-  and zero CPU fallback. See
+  and zero error/compile CPU fallback (fixed small-size latency cutoffs apply
+  below the GPU thresholds listed below and cannot be raised via env vars). See
   [`backends/sp1-6.4.0-slop-6.4.0/PROVENANCE.md`](../backends/sp1-6.4.0-slop-6.4.0/PROVENANCE.md).
 
 ## Accelerated prover stages
@@ -34,12 +36,13 @@ semantics:
 
 ### `sp1-6.4.0-slop-6.4.0` (always-on Metal, no `SP1_METAL_*` toggles required)
 
-1. **GPU Reed–Solomon DFT & single-submission inner KoalaBear Merkle** (`rust/metal-koalabear-dft`, `rust/metal-koalabear-commit`, patched into `slop-dft` 6.4.0 and `sp1-hypercube` 6.4.0; telemetry stage `inner-merkle`).
-2. **Single-submission whole-tree outer BN254 Poseidon2 Merkle** (`rust/metal-bn254-poseidon2::build_tree_raw`, patched into `slop-merkle-tree` 6.4.0; telemetry stage `outer-merkle`).
-3. **Batched LogUp / GKR + GPU first-layer, transitions, and folds** (`rust/metal-koalabear-gkr`, patched into `sp1-hypercube` 6.4.0; telemetry stage `logup`).
-4. **Embedded register-allocated Metal DAG AIR zerocheck** (`rust/metal-koalabear-air-dag`, patched into `sp1-hypercube` 6.4.0 + `p3-uni-stark` 0.4.3-succinct preprocessed-column fix; telemetry stage `air`).
-5. **Multilinear / BaseFold CPU scheduling improvements** (patched into `slop-multilinear` 6.4.0 and `slop-basefold-prover` 6.4.0).
-6. **Wrap proving-key caching & native Groth16 BN254 MSM wrapping** (patched into `sp1-prover` 6.4.0 and `sp1-recursion-gnark-ffi` 6.4.0; telemetry stage `gnark-msm`).
+1. **GPU Reed–Solomon DFT** (`rust/metal-koalabear-dft`, patched into `slop-dft` 6.4.0; telemetry stage `dft`; small-size CPU cutoff `< 16,384` cells).
+2. **Single-submission inner KoalaBear Merkle** (`rust/metal-koalabear-commit`, patched into `sp1-hypercube` 6.4.0; telemetry stage `inner-merkle`).
+3. **Single-submission whole-tree outer BN254 Poseidon2 Merkle** (`rust/metal-bn254-poseidon2::build_tree_raw`, patched into `slop-merkle-tree` 6.4.0; telemetry stage `outer-merkle`).
+4. **Batched LogUp / GKR + GPU first-layer, transitions, and folds** (`rust/metal-koalabear-gkr`, patched into `sp1-hypercube` 6.4.0; telemetry stage `logup`; small-size CPU cutoffs `< 16,384` entries per chip for folds/first-layer/transitions and `< 64` entries for whole batched rounds; upper-clamped so env vars cannot raise them).
+5. **Embedded register-allocated Metal DAG AIR zerocheck** (`rust/metal-koalabear-air-dag`, patched into `sp1-hypercube` 6.4.0 + `p3-uni-stark` 0.4.3-succinct preprocessed-column fix; telemetry stage `air`; trailing small-round CPU cutoff `< 64` row pairs, upper-clamped).
+6. **Multilinear / BaseFold CPU scheduling improvements** (patched into `slop-multilinear` 6.4.0 and `slop-basefold-prover` 6.4.0).
+7. **Wrap proving-key caching & native Groth16 BN254 MSM wrapping** (patched into `sp1-prover` 6.4.0 and `sp1-recursion-gnark-ffi` 6.4.0; telemetry stage `gnark-msm`).
 
 ## Preparing the overlay
 

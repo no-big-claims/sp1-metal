@@ -46,7 +46,6 @@ fn gate() -> &'static Mutex<()> {
 /// as it returns. A poisoned lock is recovered rather than propagated: the
 /// mutex guards nothing but the right to call into the driver, so a thread that
 /// panicked while holding it has left no state behind to be inconsistent.
-#[must_use]
 pub fn lock() -> MutexGuard<'static, ()> {
     match gate().lock() {
         Ok(g) => g,

@@ -47,7 +47,7 @@ pub const PAGE: usize = 16 * 1024;
 /// Whether Metal will take this pointer as it is.
 #[must_use]
 pub fn takeable(ptr: *const u8) -> bool {
-    ptr as usize % PAGE == 0
+    (ptr as usize).is_multiple_of(PAGE)
 }
 
 /// A buffer over `bytes` that a kernel may read, without copying if Metal will
@@ -98,21 +98,55 @@ pub unsafe fn read_only(device: &Device, bytes: &[u8]) -> Buffer {
 /// writing it has completed.
 #[must_use]
 pub unsafe fn write_into(device: &Device, bytes: &mut [u8]) -> (Buffer, bool) {
-    if !bytes.is_empty() && takeable(bytes.as_ptr()) {
-        stats::record_output(Output::Direct, bytes.len(), 0);
+    write_into_raw(device, bytes.as_mut_ptr(), bytes.len())
+}
+
+/// Like [`write_into`], but accepts a raw pointer and byte length so callers
+/// writing into uninitialized `Vec` spare capacity or `MaybeUninit` buffers do
+/// not construct `&mut [u8]` over uninitialized memory.
+///
+/// # Safety
+///
+/// When `len > 0`, `ptr` must be valid for writes of `len` bytes for the
+/// lifetime of the GPU dispatch, and the caller must not read from `[ptr, ptr + len)`
+/// until the dispatch writing it has completed.
+#[must_use]
+pub unsafe fn write_into_raw(device: &Device, ptr: *mut u8, len: usize) -> (Buffer, bool) {
+    if len > 0 && takeable(ptr.cast_const()) {
+        stats::record_output(Output::Direct, len, 0);
         let buffer = device.new_buffer_with_bytes_no_copy(
-            bytes.as_mut_ptr().cast(),
-            bytes.len() as u64,
+            ptr.cast(),
+            len as u64,
             MTLResourceOptions::StorageModeShared,
             None,
         );
         return (buffer, true);
     }
-    let buffer = device.new_buffer(
-        bytes.len().max(1) as u64,
-        MTLResourceOptions::StorageModeShared,
-    );
+    let buffer = device.new_buffer(len.max(1) as u64, MTLResourceOptions::StorageModeShared);
     (buffer, false)
+}
+
+/// This thread's command queue.
+///
+/// A `MTLCommandQueue` runs the command buffers committed to it in the order
+/// they were committed. One queue shared by four proving threads therefore
+/// makes them wait for each other even where the device could have run their
+/// work side by side, which is most of the time: the shards are independent.
+///
+/// One queue per thread rather than one per module, because two dispatches from
+/// the same thread are ordered by that thread anyway, and a queue costs a small
+/// amount of driver state.
+#[must_use]
+pub fn thread_queue(device: &metal::Device) -> metal::CommandQueue {
+    thread_local! {
+        static Q: std::cell::RefCell<Option<metal::CommandQueue>> =
+            const { std::cell::RefCell::new(None) };
+    }
+    Q.with(|q| {
+        q.borrow_mut()
+            .get_or_insert_with(|| device.new_command_queue())
+            .clone()
+    })
 }
 
 #[cfg(test)]
@@ -165,27 +199,4 @@ mod tests {
         cb.wait_until_completed();
         assert!(v.iter().enumerate().all(|(i, &x)| x == i as u32 + 1));
     }
-}
-
-/// This thread's command queue.
-///
-/// A `MTLCommandQueue` runs the command buffers committed to it in the order
-/// they were committed. One queue shared by four proving threads therefore
-/// makes them wait for each other even where the device could have run their
-/// work side by side, which is most of the time: the shards are independent.
-///
-/// One queue per thread rather than one per module, because two dispatches from
-/// the same thread are ordered by that thread anyway, and a queue costs a small
-/// amount of driver state.
-#[must_use]
-pub fn thread_queue(device: &metal::Device) -> metal::CommandQueue {
-    thread_local! {
-        static Q: std::cell::RefCell<Option<metal::CommandQueue>> =
-            const { std::cell::RefCell::new(None) };
-    }
-    Q.with(|q| {
-        q.borrow_mut()
-            .get_or_insert_with(|| device.new_command_queue())
-            .clone()
-    })
 }

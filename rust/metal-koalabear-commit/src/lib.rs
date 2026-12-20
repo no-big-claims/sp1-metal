@@ -120,43 +120,69 @@ fn upload(device: &Device, words: &[u32]) -> Buffer {
 /// Metal command buffer submission.
 ///
 /// Returns `None` only for degenerate empty inputs (`rows == 0`, no tensors, or
-/// zero total width). For all non-empty inputs, Metal execution is mandatory and
-/// panics immediately if the GPU or dispatch observer fails.
+/// zero total width). Panics if any tensor slice length disagrees with
+/// `rows * width` or overflows `u32` kernel parameters. For all valid non-empty
+/// inputs, Metal execution is mandatory and panics immediately if the GPU or
+/// dispatch observer fails.
 #[must_use]
 pub fn digest_layers(tensors: &[(&[u32], usize)], rows: usize) -> Option<Vec<Vec<[u32; 8]>>> {
     if rows == 0 || tensors.is_empty() {
         return None;
     }
-    let total_width: usize = tensors.iter().map(|(_, w)| *w).sum();
+    let mut total_width: usize = 0;
+    for (idx, (words, width)) in tensors.iter().enumerate() {
+        let expected = rows
+            .checked_mul(*width)
+            .expect("merkle tensor element count overflow");
+        assert_eq!(
+            words.len(),
+            expected,
+            "merkle tensor {idx} word count {} != rows({rows}) * width({width})",
+            words.len()
+        );
+        u32::try_from(expected).expect("merkle tensor element count exceeds u32");
+        total_width = total_width
+            .checked_add(*width)
+            .expect("merkle total width overflow");
+    }
     if total_width == 0 {
         return None;
     }
+    let padded = rows
+        .checked_next_power_of_two()
+        .expect("merkle padded height overflow");
+    u32::try_from(rows).expect("merkle rows exceeds u32");
+    u32::try_from(total_width).expect("merkle total width exceeds u32");
+    let total_cells = rows
+        .checked_mul(total_width)
+        .expect("merkle total cells overflow");
+    let gathered_bytes = total_cells
+        .checked_mul(std::mem::size_of::<u32>())
+        .expect("merkle gathered byte size overflow");
+
     metal::objc::rc::autoreleasepool(|| {
         let ctx = context();
-        let padded = rows.next_power_of_two();
-        let mut layers: Vec<Vec<[u32; 8]>> = (0..=padded.trailing_zeros())
+        // Keep every output Vec at len == 0 until GPU execution and any staged
+        // readback complete cleanly; never expose uninitialized elements.
+        let mut layers: Vec<(Vec<[u32; 8]>, usize)> = (0..=padded.trailing_zeros())
             .map(|l| {
                 let n = padded >> l;
-                let mut v: Vec<[u32; 8]> = Vec::with_capacity(n);
-                // SAFETY: the kernels write every digest before anything reads
-                // them, except the padded tail of layer zero, zeroed below.
-                unsafe { v.set_len(n) };
-                v
+                (Vec::with_capacity(n), n)
             })
             .collect();
         let mut direct = Vec::with_capacity(layers.len());
         let levels: Vec<Buffer> = layers
             .iter_mut()
-            .map(|v| {
-                let bytes = unsafe {
-                    std::slice::from_raw_parts_mut(
-                        v.as_mut_ptr().cast::<u8>(),
-                        std::mem::size_of_val(v.as_slice()),
-                    )
+            .map(|(v, n)| {
+                let byte_len = n
+                    .checked_mul(std::mem::size_of::<[u32; 8]>())
+                    .expect("merkle layer byte size overflow");
+                // SAFETY: `v` has capacity for `n` elements (`byte_len` bytes)
+                // and remains alive and unread until `submit_stage_or_panic`
+                // completes below.
+                let (buffer, aliased) = unsafe {
+                    nocopy::write_into_raw(&ctx.device, v.as_mut_ptr().cast::<u8>(), byte_len)
                 };
-                // SAFETY: the buffer is read and written only by the dispatches
-                // below, which are awaited before the vectors are read.
-                let (buffer, aliased) = unsafe { nocopy::write_into(&ctx.device, bytes) };
                 direct.push(aliased);
                 buffer
             })
@@ -177,17 +203,21 @@ pub fn digest_layers(tensors: &[(&[u32], usize)], rows: usize) -> Option<Vec<Vec
         let gathered = if tensors.len() == 1 {
             None
         } else {
-            Some(ctx.device.new_buffer(
-                (rows * total_width * std::mem::size_of::<u32>()) as u64,
-                MTLResourceOptions::StorageModeShared,
-            ))
+            Some(
+                ctx.device
+                    .new_buffer(gathered_bytes as u64, MTLResourceOptions::StorageModeShared),
+            )
         };
 
         let queue = ctx.queue();
         let cb = queue.new_command_buffer();
+        let mut dispatches = 0usize;
         if let Some(dst) = &gathered {
             let mut col = 0usize;
             for ((_, width), src) in tensors.iter().zip(uploaded.iter()) {
+                if *width == 0 {
+                    continue;
+                }
                 let enc = cb.new_compute_command_encoder();
                 enc.set_compute_pipeline_state(&ctx.gather);
                 enc.set_buffer(0, Some(src), 0);
@@ -198,6 +228,7 @@ pub fn digest_layers(tensors: &[(&[u32], usize)], rows: usize) -> Option<Vec<Vec
                 set_u32(enc, 5, (rows * width) as u32);
                 dispatch(enc, (rows * width) as u64);
                 enc.end_encoding();
+                dispatches += 1;
                 col += width;
             }
         }
@@ -211,6 +242,7 @@ pub fn digest_layers(tensors: &[(&[u32], usize)], rows: usize) -> Option<Vec<Vec
         enc.set_buffer(4, Some(&ctx.round_constants), 0);
         dispatch(enc, rows as u64);
         enc.end_encoding();
+        dispatches += 1;
         for l in 1..levels.len() {
             let parents = padded >> l;
             let enc = cb.new_compute_command_encoder();
@@ -221,30 +253,42 @@ pub fn digest_layers(tensors: &[(&[u32], usize)], rows: usize) -> Option<Vec<Vec
             enc.set_buffer(3, Some(&ctx.round_constants), 0);
             dispatch(enc, parents as u64);
             enc.end_encoding();
+            dispatches += 1;
         }
         let context_str = format!(
             "op=koalabear_merkle rows={rows} total_width={total_width} tensors={}",
             tensors.len()
         );
-        queue::submit_stage_or_panic(cb, "inner-merkle", ctx.device.name(), &context_str);
+        queue::submit_stage_or_panic(
+            cb,
+            "inner-merkle",
+            ctx.device.name(),
+            dispatches,
+            &context_str,
+        );
 
         let start = std::time::Instant::now();
         let mut copied = 0usize;
-        for ((layer, buf), aliased) in layers.iter_mut().zip(levels.iter()).zip(direct) {
-            if aliased {
-                continue;
+        let mut out = Vec::with_capacity(layers.len());
+        for (((mut layer, n), buf), aliased) in layers.into_iter().zip(levels.iter()).zip(direct) {
+            if !aliased {
+                let bytes = n * std::mem::size_of::<[u32; 8]>();
+                copied += bytes;
+                // SAFETY: the kernels wrote `n` initialized 8-word digests into `buf`
+                // and `layer` has capacity for `n` elements.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        buf.contents().cast::<u8>(),
+                        layer.as_mut_ptr().cast::<u8>(),
+                        bytes,
+                    );
+                }
             }
-            let bytes = std::mem::size_of_val(layer.as_slice());
-            copied += bytes;
-            // SAFETY: the kernels wrote eight words per digest into a buffer of
-            // exactly this size.
-            unsafe {
-                std::ptr::copy_nonoverlapping(
-                    buf.contents().cast::<u8>(),
-                    layer.as_mut_ptr().cast::<u8>(),
-                    bytes,
-                );
-            }
+            // SAFETY: every digest in `layer[..n]` is now initialized either directly
+            // by the completed Metal command buffer (plus tail zeroing) or by the
+            // copy above.
+            unsafe { layer.set_len(n) };
+            out.push(layer);
         }
         if copied > 0 {
             stats::record_output(
@@ -253,7 +297,7 @@ pub fn digest_layers(tensors: &[(&[u32], usize)], rows: usize) -> Option<Vec<Vec
                 start.elapsed().as_nanos() as u64,
             );
         }
-        Some(layers)
+        Some(out)
     })
 }
 
@@ -352,7 +396,7 @@ mod tests {
     }
 
     #[test]
-    fn notifies_inner_merkle_dispatch_hook() {
+    fn notifies_inner_merkle_dispatch_hook_and_not_dft() {
         let stages = Arc::new(Mutex::new(Vec::<String>::new()));
         let sink = Arc::clone(&stages);
         metal_dispatch_hooks::set_dispatch_observer(Some(Arc::new(move |dispatch| {
@@ -363,6 +407,15 @@ mod tests {
         let result = std::panic::catch_unwind(|| digest_layers(&[(words(&data), 8)], 64));
         metal_dispatch_hooks::set_dispatch_observer(None);
         assert!(result.expect("dispatch should succeed").is_some());
-        assert!(stages.lock().unwrap().iter().any(|s| s == "inner-merkle"));
+        let observed = stages.lock().unwrap();
+        assert!(observed.iter().any(|s| s == "inner-merkle"));
+        assert!(!observed.iter().any(|s| s == "dft"));
+    }
+
+    #[test]
+    #[should_panic(expected = "word count")]
+    fn rejects_mismatched_tensor_length_before_gpu_upload() {
+        let short = vec![0u32; 10];
+        let _ = digest_layers(&[(&short, 8)], 4);
     }
 }

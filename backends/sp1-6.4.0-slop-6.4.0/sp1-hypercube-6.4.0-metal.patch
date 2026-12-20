@@ -103,45 +103,11 @@ diff --git a/src/logup_gkr/execution.rs b/src/logup_gkr/execution.rs
  use itertools::Itertools;
  use rayon::prelude::*;
  use slop_algebra::{ExtensionField, Field};
-@@ -10,6 +12,25 @@ use crate::{prover::Traces, Interaction};
- 
- use super::{LogUpGkrCpuLayer, LogUpGkrOutput, LogupGkrCpuTraceGenerator};
- 
-+/// A vector whose elements are about to be written and are not read first.
-+///
-+/// The circuit's first layer allocates one of these per chip for the numerators
-+/// and one for the denominators, and every cell of both is written before
-+/// anything reads them -- by the kernel when the chip goes to the GPU, and by a
-+/// `par_chunks_exact_mut` over the whole array when it does not. Filling them
-+/// first is a wasted pass over the largest arrays in the phase, and the
-+/// denominators are filled with ones rather than zeros, so it is a real loop
-+/// rather than a memset.
-+#[allow(clippy::uninit_vec)]
-+fn uninit_vec<T>(len: usize) -> Vec<T> {
-+    let mut v = Vec::with_capacity(len);
-+    // SAFETY: `T` is a field element -- a plain array of words with no invalid
-+    // bit patterns and no drop glue -- and every element is written before it
-+    // is read. See the note above for why that holds on both paths.
-+    unsafe { v.set_len(len) };
-+    v
-+}
-+
- pub(crate) fn generate_interaction_vals<F: Field, EF: ExtensionField<F>>(
-     interaction: &Interaction<F>,
-     preprocessed_row: &[F],
-@@ -110,6 +131,7 @@ impl<F: Field, EF: ExtensionField<F>, A> LogupGkrCpuTraceGenerator<F, EF, A> {
-     #[allow(clippy::too_many_lines)]
-     #[allow(clippy::unused_self)]
-     #[allow(clippy::needless_pass_by_value)]
-+    #[allow(clippy::uninit_vec)]
-     pub(crate) fn generate_first_layer(
-         &self,
-         interactions: &BTreeMap<String, Vec<(&Interaction<F>, bool)>>,
-@@ -128,17 +150,52 @@ impl<F: Field, EF: ExtensionField<F>, A> LogupGkrCpuTraceGenerator<F, EF, A> {
+@@ -128,17 +130,67 @@ impl<F: Field, EF: ExtensionField<F>, A> LogupGkrCpuTraceGenerator<F, EF, A> {
          let betas = Mle::partial_lagrange(&beta_seed).guts().as_slice().to_vec();
          let mut total_interactions = 0;
          for (name, interactions) in interactions.iter() {
-+                        let chip_started = std::time::Instant::now();
++            let chip_started = std::time::Instant::now();
              let main_trace = main_traces.get(name.as_str()).unwrap().clone();
              let height = main_trace.num_real_entries();
  
@@ -150,50 +116,66 @@ diff --git a/src/logup_gkr/execution.rs b/src/logup_gkr/execution.rs
              total_interactions += num_interactions;
 -            let mut numer_evals = vec![F::zero(); height * num_interactions];
 -            let mut denom_evals = vec![EF::one(); height * num_interactions];
-+            // Uninitialised, because both paths below write every cell: the
-+            // kernel fills the whole array and the CPU loop covers it with
-+            // `par_chunks_exact_mut`. Filling first is a wasted pass over the
-+            // largest thing this function touches, and the denominators are the
-+            // expensive half -- ones rather than zeros, so not a memset.
-+            let mut numer_evals = uninit_vec::<F>(height * num_interactions);
-+            let mut denom_evals = uninit_vec::<EF>(height * num_interactions);
++            let total = height * num_interactions;
++            // Reserve capacity without exposing uninitialized elements: GPU
++            // writes through raw pointers and sets `len` only after completion;
++            // the small-chip CPU path initializes explicitly before writing.
++            let mut numer_evals = Vec::<F>::with_capacity(total);
++            let mut denom_evals = Vec::<EF>::with_capacity(total);
  
-             // println!("preprocessed_trace: {:?}", preprocessed_trace.num_variables());
+-            // println!("preprocessed_trace: {:?}", preprocessed_trace.num_variables());
 -            if height > 0 {
 +            // Every cell here is one affine form over a row and a handful of
 +            // extension multiplies, with no dependence between cells, so the
 +            // whole chip is a single dispatch. The forms are fixed per chip and
 +            // go up as a table rather than as generated code.
-+                        let on_gpu = height > 0
++            let on_gpu = height > 0
 +                && {
 +                    // The slice and the width come from the same place: a
 +                    // preprocessed table can be present but empty, and taking
 +                    // the width from the padded MLE while taking the values
 +                    // from its inner one would let the kernel index past them.
 +                    let prep_inner = preprocessed_trace.as_ref().and_then(|p| p.inner().as_ref());
-+                    crate::metal::first_layer_chip(
-+                        interactions,
-+                        main_trace.inner().as_ref().unwrap().guts().as_slice(),
-+                        main_trace.num_polynomials(),
-+                        prep_inner.map_or(&[][..], |i| i.guts().as_slice()),
-+                        prep_inner.map_or(0, |i| i.num_polynomials()),
-+                        height,
-+                        alpha,
-+                        &betas,
-+                        &mut numer_evals,
-+                        &mut denom_evals,
-+                    )
++                    // SAFETY: `numer_evals` and `denom_evals` each have capacity for
++                    // `total` elements; `first_layer_chip_raw` initializes all `total`
++                    // elements before returning `true`.
++                    unsafe {
++                        crate::metal::first_layer_chip_raw(
++                            interactions,
++                            main_trace.inner().as_ref().unwrap().guts().as_slice(),
++                            main_trace.num_polynomials(),
++                            prep_inner.map_or(&[][..], |i| i.guts().as_slice()),
++                            prep_inner.map_or(0, |i| i.num_polynomials()),
++                            height,
++                            alpha,
++                            &betas,
++                            numer_evals.as_mut_ptr(),
++                            numer_evals.capacity(),
++                            denom_evals.as_mut_ptr(),
++                            denom_evals.capacity(),
++                        )
++                    }
 +                };
++            if on_gpu {
++                // SAFETY: Metal completed cleanly and wrote every element in `..total`.
++                unsafe {
++                    numer_evals.set_len(total);
++                    denom_evals.set_len(total);
++                }
++            } else {
++                numer_evals.resize(total, F::zero());
++                denom_evals.resize(total, EF::one());
++            }
 +            // Under `SP1_METAL_FIRST_LAYER=check` both paths run and the
 +            // results are compared, on every chip of a real proof.
-+                        let expected = (on_gpu && crate::metal::first_layer_check())
++            let expected = (on_gpu && crate::metal::first_layer_check())
 +                .then(|| (numer_evals.clone(), denom_evals.clone()));
-+                        let run_cpu = !on_gpu || expected.is_some();
++            let run_cpu = !on_gpu || expected.is_some();
 +            if height > 0 && run_cpu {
                  match preprocessed_trace {
                      Some(prep) => {
                          numer_evals
-@@ -219,6 +276,17 @@ impl<F: Field, EF: ExtensionField<F>, A> LogupGkrCpuTraceGenerator<F, EF, A> {
+@@ -219,6 +271,17 @@ impl<F: Field, EF: ExtensionField<F>, A> LogupGkrCpuTraceGenerator<F, EF, A> {
                  }
              }
  
@@ -211,7 +193,7 @@ diff --git a/src/logup_gkr/execution.rs b/src/logup_gkr/execution.rs
              let numerator = RowMajorMatrix::new(numer_evals, num_interactions);
              let denominator = RowMajorMatrix::new(denom_evals, num_interactions);
              let numer_mle = Mle::from(numerator);
-@@ -238,6 +306,11 @@ impl<F: Field, EF: ExtensionField<F>, A> LogupGkrCpuTraceGenerator<F, EF, A> {
+@@ -238,6 +301,11 @@ impl<F: Field, EF: ExtensionField<F>, A> LogupGkrCpuTraceGenerator<F, EF, A> {
              denominator_0.push(denom_0);
              numerator_1.push(numer_1);
              denominator_1.push(denom_1);
@@ -223,7 +205,7 @@ diff --git a/src/logup_gkr/execution.rs b/src/logup_gkr/execution.rs
          }
          let num_interaction_variables = total_interactions.next_power_of_two().ilog2();
  
-@@ -267,22 +340,72 @@ impl<F: Field, EF: ExtensionField<F>, A> LogupGkrCpuTraceGenerator<F, EF, A> {
+@@ -267,22 +335,72 @@ impl<F: Field, EF: ExtensionField<F>, A> LogupGkrCpuTraceGenerator<F, EF, A> {
          let mut denominator_0 = Vec::new();
          let mut numerator_1 = Vec::new();
          let mut denominator_1 = Vec::new();
@@ -296,7 +278,7 @@ diff --git a/src/logup_gkr/execution.rs b/src/logup_gkr/execution.rs
                  n0_mle
                      .guts()
                      .as_slice()
-@@ -346,6 +469,7 @@ impl<F: Field, EF: ExtensionField<F>, A> LogupGkrCpuTraceGenerator<F, EF, A> {
+@@ -346,6 +464,7 @@ impl<F: Field, EF: ExtensionField<F>, A> LogupGkrCpuTraceGenerator<F, EF, A> {
                              }
                          },
                      );
@@ -304,7 +286,7 @@ diff --git a/src/logup_gkr/execution.rs b/src/logup_gkr/execution.rs
              }
              let next_n0_padded = PaddedMle::padded_with_zeros(
                  Arc::new(Mle::from(RowMajorMatrix::new(next_n0, num_interactions))),
-@@ -369,6 +493,11 @@ impl<F: Field, EF: ExtensionField<F>, A> LogupGkrCpuTraceGenerator<F, EF, A> {
+@@ -369,6 +488,11 @@ impl<F: Field, EF: ExtensionField<F>, A> LogupGkrCpuTraceGenerator<F, EF, A> {
              denominator_0.push(next_d0_padded);
              numerator_1.push(next_n1_padded);
              denominator_1.push(next_d1_padded);
@@ -907,7 +889,7 @@ diff --git a/src/logup_gkr/metal.rs b/src/logup_gkr/metal.rs
 new file mode 100644
 --- /dev/null
 +++ b/src/logup_gkr/metal.rs
-@@ -0,0 +1,2111 @@
+@@ -0,0 +1,2157 @@
 +// SPDX-License-Identifier: MIT OR Apache-2.0
 +// Origin: hashberg-io/sp1-metal v1.0.0 (ff254ad2eaa0e5af113c4432fee69a86a5034ba5),
 +// crates/vendor/sp1-hypercube/src/logup_gkr/metal.rs — hardened by No Big Claims
@@ -976,15 +958,18 @@ new file mode 100644
 +/// CPU; on a layer of a few hundred entries it is far slower, and the crossover
 +/// is around here.
 +const DEFAULT_MIN_ENTRIES_FOR_GPU: usize = 1 << 14;
++const DEFAULT_MIN_LAYER_ENTRIES: usize = 1 << 6;
 +
-+/// The threshold in force, overridable with `SP1_METAL_MIN_ENTRIES` — which
-+/// tests set to zero so that small shapes still reach the kernels.
++/// The threshold in force, overridable downward with `SP1_METAL_MIN_ENTRIES`
++/// (clamped to `<= DEFAULT_MIN_ENTRIES_FOR_GPU` so an env var can never raise
++/// the cutoff to offload mandatory GPU work onto CPU).
 +fn min_entries_for_gpu() -> usize {
 +    static MIN: OnceLock<usize> = OnceLock::new();
 +    *MIN.get_or_init(|| {
 +        std::env::var("SP1_METAL_MIN_ENTRIES")
 +            .ok()
-+            .and_then(|v| v.parse().ok())
++            .and_then(|v| v.parse::<usize>().ok())
++            .map(|v| v.min(DEFAULT_MIN_ENTRIES_FOR_GPU))
 +            .unwrap_or(DEFAULT_MIN_ENTRIES_FOR_GPU)
 +    })
 +}
@@ -1026,7 +1011,8 @@ new file mode 100644
 +}
 +
 +/// Entries in a whole layer below which even a batched dispatch is not worth
-+/// it, overridable with `SP1_METAL_MIN_LAYER`.
++/// it, overridable downward with `SP1_METAL_MIN_LAYER` (clamped to
++/// `<= DEFAULT_MIN_LAYER_ENTRIES`).
 +///
 +/// Much lower than the per-chip threshold, and for a different reason: a chip
 +/// below that threshold would need a dispatch to itself, whereas a layer below
@@ -1036,8 +1022,9 @@ new file mode 100644
 +    *MIN.get_or_init(|| {
 +        std::env::var("SP1_METAL_MIN_LAYER")
 +            .ok()
-+            .and_then(|v| v.parse().ok())
-+            .unwrap_or(1 << 6)
++            .and_then(|v| v.parse::<usize>().ok())
++            .map(|v| v.min(DEFAULT_MIN_LAYER_ENTRIES))
++            .unwrap_or(DEFAULT_MIN_LAYER_ENTRIES)
 +    })
 +}
 +
@@ -1468,15 +1455,16 @@ new file mode 100644
 +    out
 +}
 +
-+/// Commits a command buffer, waits for it, and records what the GPU spent
-+/// against the site that submitted it.
-+fn run_and_record_at(cb: &metal::CommandBufferRef, site: usize) {
++/// Commits a non-empty command buffer, waits for it, and records what the GPU
++/// spent against the site that submitted it.
++fn run_and_record_at(cb: &metal::CommandBufferRef, site: usize, dispatches: usize) {
 +    let ctx = context();
 +    let (wall, gpu) = metal_core::queue::submit_stage_or_panic(
 +        cb,
 +        "logup",
 +        ctx.device.name(),
-+        &format!("op=gkr site={}", SITE_NAMES[site]),
++        dispatches,
++        &format!("op=gkr site={} dispatches={dispatches}", SITE_NAMES[site]),
 +    );
 +    let mut m = SITES[site].lock().expect("poisoned");
 +    m.0 += 1;
@@ -1720,7 +1708,8 @@ new file mode 100644
 +    let Some(cb) = command_buffer else {
 +        return totals;
 +    };
-+    run_and_record_at(cb, 0);
++    let dispatches = held.len() + usize::from(batch.is_some());
++    run_and_record_at(cb, 0, dispatches);
 +    if let Some((partials, groups, _)) = batch {
 +        let raw = partials.contents().cast::<EF>();
 +        let mut sum = (EF::zero(), EF::zero(), EF::zero());
@@ -1948,41 +1937,59 @@ new file mode 100644
 +        pooled(|| {
 +        let ctx = context();
 +        let queue = ctx.queue();
-+        let cb = queue.new_command_buffer();
++        let mut command_buffer: Option<&metal::CommandBufferRef> = None;
++        let mut dispatches = 0usize;
 +        let num_pso = if is::<F, BaseField>() { &ctx.fold_base } else { &ctx.fold_ext };
-+        let stage_num = |ms: &[PaddedMle<F>]| -> Vec<Fold> {
-+            ms.iter()
-+                .map(|m| {
-+                    if is::<F, BaseField>() {
-+                        let m: &PaddedMle<BaseField> = unsafe { &*std::ptr::from_ref(m).cast() };
-+                        stage_fold(cb, num_pso, m, a)
-+                    } else {
-+                        let m: &PaddedMle<EF> = unsafe { &*std::ptr::from_ref(m).cast() };
-+                        stage_fold(cb, num_pso, m, a)
-+                    }
-+                })
-+                .collect()
-+        };
-+        let stage_den = |ms: &[PaddedMle<K>]| -> Vec<Fold> {
-+            ms.iter()
-+                .map(|m| {
++        let s_n0: Vec<Fold> = numerators
++            .0
++            .iter()
++            .map(|m| {
++                if is::<F, BaseField>() {
++                    let m: &PaddedMle<BaseField> = unsafe { &*std::ptr::from_ref(m).cast() };
++                    stage_fold(&mut command_buffer, &queue, &mut dispatches, num_pso, m, a)
++                } else {
 +                    let m: &PaddedMle<EF> = unsafe { &*std::ptr::from_ref(m).cast() };
-+                    stage_fold(cb, &ctx.fold_ext, m, a)
-+                })
-+                .collect()
-+        };
-+        let staged = (
-+            stage_num(numerators.0),
-+            stage_den(denominators.0),
-+            stage_num(numerators.1),
-+            stage_den(denominators.1),
-+        );
-+        run_and_record_at(cb, 1);
++                    stage_fold(&mut command_buffer, &queue, &mut dispatches, num_pso, m, a)
++                }
++            })
++            .collect();
++        let s_d0: Vec<Fold> = denominators
++            .0
++            .iter()
++            .map(|m| {
++                let m: &PaddedMle<EF> = unsafe { &*std::ptr::from_ref(m).cast() };
++                stage_fold(&mut command_buffer, &queue, &mut dispatches, &ctx.fold_ext, m, a)
++            })
++            .collect();
++        let s_n1: Vec<Fold> = numerators
++            .1
++            .iter()
++            .map(|m| {
++                if is::<F, BaseField>() {
++                    let m: &PaddedMle<BaseField> = unsafe { &*std::ptr::from_ref(m).cast() };
++                    stage_fold(&mut command_buffer, &queue, &mut dispatches, num_pso, m, a)
++                } else {
++                    let m: &PaddedMle<EF> = unsafe { &*std::ptr::from_ref(m).cast() };
++                    stage_fold(&mut command_buffer, &queue, &mut dispatches, num_pso, m, a)
++                }
++            })
++            .collect();
++        let s_d1: Vec<Fold> = denominators
++            .1
++            .iter()
++            .map(|m| {
++                let m: &PaddedMle<EF> = unsafe { &*std::ptr::from_ref(m).cast() };
++                stage_fold(&mut command_buffer, &queue, &mut dispatches, &ctx.fold_ext, m, a)
++            })
++            .collect();
++        if let Some(cb) = command_buffer {
++            run_and_record_at(cb, 1, dispatches);
++        }
 +        let out = (
-+            finish_all(staged.0),
-+            finish_all(staged.1),
-+            finish_all(staged.2),
-+            finish_all(staged.3),
++            finish_all(s_n0),
++            finish_all(s_d0),
++            finish_all(s_n1),
++            finish_all(s_d1),
 +        );
 +        // SAFETY: K is EF, checked above.
 +        unsafe { std::mem::transmute_copy(&std::mem::ManuallyDrop::new(out)) }
@@ -2137,24 +2144,15 @@ new file mode 100644
 +
 +    pooled(|| {
 +    let mut values: Vec<EF> = Vec::with_capacity(total);
-+    // SAFETY: the kernel writes every element before anything reads them.
-+    unsafe { values.set_len(total) };
 +    let out_bytes = total * std::mem::size_of::<EF>();
-+    let direct = metal_core::nocopy::takeable(values.as_ptr().cast());
-+    record_out(direct, out_bytes);
-+    let out_buf = if direct {
-+        // SAFETY: borrowed only for the dispatch, which is awaited below.
-+        unsafe {
-+            ctx.device.new_buffer_with_bytes_no_copy(
-+                values.as_ptr().cast(),
-+                out_bytes as u64,
-+                MTLResourceOptions::StorageModeShared,
-+                None,
-+            )
-+        }
-+    } else {
-+        ctx.device.new_buffer(out_bytes.max(1) as u64, MTLResourceOptions::StorageModeShared)
++    // SAFETY: `values` has capacity for `total` elements (`out_bytes` bytes)
++    // and remains unread until `run_and_record_at` completes below.
++    let (out_buf, direct) = unsafe {
++        metal_core::nocopy::write_into_raw(&ctx.device, values.as_mut_ptr().cast::<u8>(), out_bytes)
 +    };
++    if !direct {
++        record_out(false, out_bytes);
++    }
 +
 +    let in_buf = upload_mle(&inner);
 +    let pad_buf = upload(padding_words);
@@ -2166,7 +2164,7 @@ new file mode 100644
 +    let queue = ctx.queue();
 +    let cb = queue.new_command_buffer();
 +    encode_fold(cb, pso, &in_buf, &pad_buf, &out_buf, params, alpha_words, total);
-+    run_and_record_at(cb, 2);
++    run_and_record_at(cb, 2, 1);
 +
 +    if !direct {
 +        // SAFETY: the kernel wrote `out_bytes` bytes of extension elements.
@@ -2178,6 +2176,9 @@ new file mode 100644
 +            );
 +        }
 +    }
++    // SAFETY: every element in `values[..total]` is now initialized either
++    // directly by the completed Metal command buffer or by the copy above.
++    unsafe { values.set_len(total) };
 +    let guts = slop_tensor::Tensor::from(values).reshape([out_rows, width]);
 +    PaddedMle::padded(Arc::new(Mle::new(guts)), out_vars, new_padding)
 +    })
@@ -2225,6 +2226,7 @@ new file mode 100644
 +/// A fold whose dispatch has been encoded but not yet awaited.
 +struct PendingFold {
 +    values: Vec<EF>,
++    total: usize,
 +    out_buf: Buffer,
 +    direct: bool,
 +    out_rows: usize,
@@ -2237,8 +2239,9 @@ new file mode 100644
 +impl PendingFold {
 +    fn finish(mut self) -> PaddedMle<EF> {
 +        if !self.direct {
-+            let bytes = self.out_rows * self.width * std::mem::size_of::<EF>();
-+            // SAFETY: the kernel wrote that many bytes of extension elements.
++            let bytes = self.total * std::mem::size_of::<EF>();
++            // SAFETY: the kernel wrote that many bytes of extension elements
++            // and `self.values` has capacity for `self.total` elements.
 +            unsafe {
 +                std::ptr::copy_nonoverlapping(
 +                    self.out_buf.contents().cast::<u8>(),
@@ -2247,6 +2250,10 @@ new file mode 100644
 +                );
 +            }
 +        }
++        // SAFETY: every element in `self.values[..self.total]` is now
++        // initialized either directly by the completed Metal command buffer or
++        // by the staged copy above.
++        unsafe { self.values.set_len(self.total) };
 +        drop(self.held);
 +        let guts = slop_tensor::Tensor::from(self.values).reshape([self.out_rows, self.width]);
 +        PaddedMle::padded(Arc::new(Mle::new(guts)), self.out_vars, self.padding)
@@ -2259,10 +2266,12 @@ new file mode 100644
 +    Pending(PendingFold),
 +}
 +
-+/// Encodes one padded MLE's fold into `cb`, or completes it outright when there
-+/// is nothing to compute.
-+fn stage_fold<T: slop_algebra::Field>(
-+    cb: &metal::CommandBufferRef,
++/// Encodes one padded MLE's fold into `command_buffer` (created lazily), or
++/// completes it outright on CPU when below `min_entries_for_gpu()` or empty.
++fn stage_fold<'a, T: slop_algebra::Field>(
++    command_buffer: &mut Option<&'a metal::CommandBufferRef>,
++    queue: &'a CommandQueue,
++    dispatches: &mut usize,
 +    pso: &ComputePipelineState,
 +    mle: &PaddedMle<T>,
 +    alpha: EF,
@@ -2287,29 +2296,20 @@ new file mode 100644
 +        return Fold::Done(mle.fix_last_variable(alpha));
 +    }
 +    let mut values: Vec<EF> = Vec::with_capacity(total);
-+    // SAFETY: the kernel writes every element before anything reads them.
-+    unsafe { values.set_len(total) };
 +    let out_bytes = total * std::mem::size_of::<EF>();
-+    let direct = metal_core::nocopy::takeable(values.as_ptr().cast());
-+    record_out(direct, out_bytes);
-+    let out_buf = if direct {
-+        // SAFETY: borrowed until the batch is awaited, which happens before the
-+        // values are read.
-+        unsafe {
-+            ctx.device.new_buffer_with_bytes_no_copy(
-+                values.as_ptr().cast(),
-+                out_bytes as u64,
-+                MTLResourceOptions::StorageModeShared,
-+                None,
-+            )
-+        }
-+    } else {
-+        ctx.device.new_buffer(out_bytes as u64, MTLResourceOptions::StorageModeShared)
++    // SAFETY: `values` has capacity for `total` elements (`out_bytes` bytes)
++    // and stays at len 0 until the batch command buffer completes.
++    let (out_buf, direct) = unsafe {
++        metal_core::nocopy::write_into_raw(&ctx.device, values.as_mut_ptr().cast::<u8>(), out_bytes)
 +    };
++    if !direct {
++        record_out(false, out_bytes);
++    }
 +    let in_buf = upload_mle(&inner);
 +    let alpha_words: [u32; 4] = unsafe { std::mem::transmute_copy(&alpha) };
 +    let params =
 +        FoldParams { out_rows: out_rows as u32, rows: rows as u32, width: width as u32 };
++    let cb = *command_buffer.get_or_insert_with(|| queue.new_command_buffer());
 +    let enc = cb.new_compute_command_encoder();
 +    enc.set_compute_pipeline_state(pso);
 +    enc.set_buffer(0, Some(&in_buf), 0);
@@ -2323,8 +2323,10 @@ new file mode 100644
 +        MTLSize::new(THREADS.min(threads.max(1)), 1, 1),
 +    );
 +    enc.end_encoding();
++    *dispatches += 1;
 +    Fold::Pending(PendingFold {
 +        values,
++        total,
 +        out_buf,
 +        direct,
 +        out_rows,
@@ -2358,7 +2360,8 @@ new file mode 100644
 +    *MIN.get_or_init(|| {
 +        std::env::var("SP1_METAL_ZEROCHECK_FOLD")
 +            .ok()
-+            .and_then(|v| v.parse().ok())
++            .and_then(|v| v.parse::<usize>().ok())
++            .map(|v| v.min(DEFAULT_MIN_ENTRIES_FOR_GPU))
 +            .unwrap_or_else(min_entries_for_gpu)
 +    })
 +}
@@ -2416,9 +2419,11 @@ new file mode 100644
 +///
 +/// Unified memory lets the kernel write straight into the `Vec` that will back
 +/// the MLE when its pages are aligned for Metal to take them, which for the
-+/// sizes that matter they are.
++/// sizes that matter they are. `values` stays at `len == 0` until `finish`
++/// runs after GPU completion.
 +struct Out {
 +    values: Vec<EF>,
++    len: usize,
 +    buffer: Buffer,
 +    direct: bool,
 +}
@@ -2426,32 +2431,24 @@ new file mode 100644
 +impl Out {
 +    fn new(device: &Device, total: usize) -> Self {
 +        let mut values: Vec<EF> = Vec::with_capacity(total);
-+        // SAFETY: the kernel writes every element before anything reads them.
-+        unsafe { values.set_len(total) };
 +        let bytes = total * std::mem::size_of::<EF>();
-+        let direct = metal_core::nocopy::takeable(values.as_ptr().cast());
-+        record_out(direct, bytes);
-+        let buffer = if direct {
-+            // SAFETY: borrowed only for the dispatch, which is awaited below.
-+            unsafe {
-+                device.new_buffer_with_bytes_no_copy(
-+                    values.as_ptr().cast(),
-+                    bytes as u64,
-+                    MTLResourceOptions::StorageModeShared,
-+                    None,
-+                )
-+            }
-+        } else {
-+            device.new_buffer(bytes.max(1) as u64, MTLResourceOptions::StorageModeShared)
++        // SAFETY: `values` has capacity for `total` elements (`bytes` bytes)
++        // and stays at len 0 until `finish` runs after GPU completion.
++        let (buffer, direct) = unsafe {
++            metal_core::nocopy::write_into_raw(device, values.as_mut_ptr().cast::<u8>(), bytes)
 +        };
-+        Self { values, buffer, direct }
++        if !direct {
++            record_out(false, bytes);
++        }
++        Self { values, len: total, buffer, direct }
 +    }
 +
 +    fn finish(mut self) -> Vec<EF> {
 +        if !self.direct {
-+            let bytes = self.values.len() * std::mem::size_of::<EF>();
++            let bytes = self.len * std::mem::size_of::<EF>();
 +            let start = std::time::Instant::now();
-+            // SAFETY: the kernel wrote that many bytes of extension elements.
++            // SAFETY: the kernel wrote `bytes` bytes of extension elements and
++            // `self.values` has capacity for `self.len` elements.
 +            unsafe {
 +                std::ptr::copy_nonoverlapping(
 +                    self.buffer.contents().cast::<u8>(),
@@ -2461,6 +2458,10 @@ new file mode 100644
 +            }
 +            stats::record_output(Output::Staged, 0, start.elapsed().as_nanos() as u64);
 +        }
++        // SAFETY: every element in `self.values[..self.len]` is now
++        // initialized either directly by the completed Metal command buffer or
++        // by the staged copy above.
++        unsafe { self.values.set_len(self.len) };
 +        self.values
 +    }
 +}
@@ -2475,8 +2476,10 @@ new file mode 100644
 +/// when the fields are not the ones the kernels are written for, leaving the
 +/// caller to do it the way it always did.
 +#[allow(clippy::too_many_arguments)]
-+fn stage_transition<K, E>(
-+    cb: &metal::CommandBufferRef,
++fn stage_transition<'a, K, E>(
++    command_buffer: &mut Option<&'a metal::CommandBufferRef>,
++    queue: &'a CommandQueue,
++    dispatches: &mut usize,
 +    n0: &[K],
 +    d0: &[E],
 +    n1: &[K],
@@ -2499,7 +2502,7 @@ new file mode 100644
 +    if !transition_on_gpu() {
 +        return None;
 +    }
-+    let total = out_rows * width;
++    let total = out_rows.checked_mul(width)?;
 +    if total == 0 || width == 0 || total < min_entries_for_gpu() {
 +        return None;
 +    }
@@ -2510,13 +2513,15 @@ new file mode 100644
 +    if out_rows != rows.div_ceil(2) {
 +        return None;
 +    }
-+    if n0.len() != rows * width || n1.len() != rows * width {
++    let expected_in = rows.checked_mul(width)?;
++    if n0.len() != expected_in || n1.len() != expected_in {
 +        return None;
 +    }
-+    if d0.len() != rows * width || d1.len() != rows * width {
++    if d0.len() != expected_in || d1.len() != expected_in {
 +        return None;
 +    }
 +    let ctx = context();
++    let cb = *command_buffer.get_or_insert_with(|| queue.new_command_buffer());
 +    let out = pooled(|| {
 +        let outs = [
 +            Out::new(&ctx.device, total),
@@ -2559,6 +2564,7 @@ new file mode 100644
 +        enc.end_encoding();
 +        outs
 +    });
++    *dispatches += 1;
 +    Some(out)
 +}
 +
@@ -2598,17 +2604,29 @@ new file mode 100644
 +    pooled(|| {
 +    let ctx = context();
 +    let queue = ctx.queue();
-+    let cb = queue.new_command_buffer();
++    let mut command_buffer: Option<&metal::CommandBufferRef> = None;
++    let mut dispatches = 0usize;
 +    let staged: Vec<Option<[Out; 4]>> = chips
 +        .iter()
 +        .map(|&(n0, d0, n1, d1, width, rows, out_rows)| {
-+            stage_transition(cb, n0, d0, n1, d1, width, rows, out_rows)
++            stage_transition(
++                &mut command_buffer,
++                &queue,
++                &mut dispatches,
++                n0,
++                d0,
++                n1,
++                d1,
++                width,
++                rows,
++                out_rows,
++            )
 +        })
 +        .collect();
-+    if staged.iter().all(Option::is_none) {
++    let Some(cb) = command_buffer else {
 +        return vec![None; chips.len()];
-+    }
-+    run_and_record_at(cb, 3);
++    };
++    run_and_record_at(cb, 3, dispatches);
 +    staged
 +        .into_iter()
 +        .map(|outs| {
@@ -2713,13 +2731,18 @@ new file mode 100644
 +}
 +
 +/// Fills one chip's numerator and denominator evaluations for the first GKR
-+/// layer.
++/// layer into raw destination buffers without requiring callers to initialize
++/// `Vec` elements before GPU completion.
 +///
-+/// Returns `false` when the chip is too small to be worth a dispatch, or the
-+/// fields are not the ones the kernels are written for, leaving the caller to
-+/// fill them the way it always did. On `true` both slices are fully written.
++/// Returns `false` when the chip is below `min_entries_for_gpu()`, or the
++/// fields are not the ones the kernels are written for. On `true`, every one of
++/// the `rows * interactions.len()` elements in both outputs has been initialized.
++///
++/// # Safety
++/// `numer_ptr` and `denom_ptr` must be valid for writes of at least
++/// `rows * interactions.len()` elements (`numer_cap` / `denom_cap`).
 +#[allow(clippy::too_many_arguments)]
-+pub(crate) fn first_layer_chip<F, EF>(
++pub(crate) unsafe fn first_layer_chip_raw<F, EF>(
 +    interactions: &[(&crate::Interaction<F>, bool)],
 +    main: &[F],
 +    main_width: usize,
@@ -2728,8 +2751,10 @@ new file mode 100644
 +    rows: usize,
 +    alpha: EF,
 +    betas: &[EF],
-+    numer_out: &mut [F],
-+    denom_out: &mut [EF],
++    numer_ptr: *mut F,
++    numer_cap: usize,
++    denom_ptr: *mut EF,
++    denom_cap: usize,
 +) -> bool
 +where
 +    F: slop_algebra::Field,
@@ -2742,12 +2767,14 @@ new file mode 100644
 +        return false;
 +    }
 +    let n = interactions.len();
-+    let total = rows * n;
++    let Some(total) = rows.checked_mul(n) else {
++        return false;
++    };
 +    if n == 0 || rows == 0 || total < min_entries_for_gpu() {
 +        return false;
 +    }
-+    debug_assert_eq!(numer_out.len(), total);
-+    debug_assert_eq!(denom_out.len(), total);
++    assert!(numer_cap >= total, "first_layer numer output capacity too small");
++    assert!(denom_cap >= total, "first_layer denom output capacity too small");
 +    // The kernel indexes `betas` by an interaction's position, so a chip with
 +    // more values than the seed provides would read past the end.
 +    let widest = interactions.iter().map(|(i, _)| i.values.len()).max().unwrap_or(0);
@@ -2756,7 +2783,13 @@ new file mode 100644
 +    }
 +    // The kernel indexes both traces by row, so refuse anything it could read
 +    // past rather than trusting the caller's widths.
-+    if main.len() < rows * main_width || prep.len() < rows * prep_width {
++    let Some(min_main) = rows.checked_mul(main_width) else {
++        return false;
++    };
++    let Some(min_prep) = rows.checked_mul(prep_width) else {
++        return false;
++    };
++    if main.len() < min_main || prep.len() < min_prep {
 +        return false;
 +    }
 +    let _phase = stats::enter(stats::Phase::Gkr);
@@ -2784,20 +2817,15 @@ new file mode 100644
 +        let b_arg = up(as_words(&tables.arg_index));
 +        let b_send = up(as_words(&tables.is_send));
 +
-+        let numer_bytes = std::mem::size_of_val(numer_out);
-+        let denom_bytes = std::mem::size_of_val(denom_out);
-+        // SAFETY: as above, and nothing reads the outputs until the wait below.
++        let numer_bytes = total * std::mem::size_of::<F>();
++        let denom_bytes = total * std::mem::size_of::<EF>();
++        // SAFETY: caller guarantees `numer_ptr` and `denom_ptr` are valid for
++        // `numer_bytes` and `denom_bytes` writable bytes and unread until return.
 +        let (b_numer, numer_direct) = unsafe {
-+            metal_core::nocopy::write_into(
-+                &ctx.device,
-+                std::slice::from_raw_parts_mut(numer_out.as_mut_ptr().cast::<u8>(), numer_bytes),
-+            )
++            metal_core::nocopy::write_into_raw(&ctx.device, numer_ptr.cast::<u8>(), numer_bytes)
 +        };
 +        let (b_denom, denom_direct) = unsafe {
-+            metal_core::nocopy::write_into(
-+                &ctx.device,
-+                std::slice::from_raw_parts_mut(denom_out.as_mut_ptr().cast::<u8>(), denom_bytes),
-+            )
++            metal_core::nocopy::write_into_raw(&ctx.device, denom_ptr.cast::<u8>(), denom_bytes)
 +        };
 +
 +        #[repr(C)]
@@ -2833,11 +2861,11 @@ new file mode 100644
 +        let groups = (total as u64).div_ceil(THREADS).min(MAX_GROUPS as u64).max(1);
 +        enc.dispatch_thread_groups(MTLSize::new(groups, 1, 1), MTLSize::new(THREADS, 1, 1));
 +        enc.end_encoding();
-+        run_and_record_at(cb, 4);
++        run_and_record_at(cb, 4, 1);
 +
 +        for (direct, buffer, ptr, bytes) in [
-+            (numer_direct, &b_numer, numer_out.as_mut_ptr().cast::<u8>(), numer_bytes),
-+            (denom_direct, &b_denom, denom_out.as_mut_ptr().cast::<u8>(), denom_bytes),
++            (numer_direct, &b_numer, numer_ptr.cast::<u8>(), numer_bytes),
++            (denom_direct, &b_denom, denom_ptr.cast::<u8>(), denom_bytes),
 +        ] {
 +            if direct {
 +                continue;
@@ -3373,7 +3401,7 @@ diff --git a/src/prover/zerocheck/metal.rs b/src/prover/zerocheck/metal.rs
 new file mode 100644
 --- /dev/null
 +++ b/src/prover/zerocheck/metal.rs
-@@ -0,0 +1,359 @@
+@@ -0,0 +1,371 @@
 +// SPDX-License-Identifier: MIT OR Apache-2.0
 +//! Zerocheck round reduction on Apple Metal via the embedded register-allocated
 +//! DAG evaluator (`metal-koalabear-air-dag`).
@@ -3693,6 +3721,18 @@ new file mode 100644
 +    let prep_rows = prep_inner.map_or(0, |p| p.guts().sizes()[0]);
 +    if prep_w > 0 && prep_inner.is_none() {
 +        return None;
++    }
++    assert_eq!(
++        main_inner.guts().as_slice().len(),
++        rows.checked_mul(main_w).expect("zerocheck main size overflow"),
++        "zerocheck main trace length mismatch for {chip_name}"
++    );
++    if let Some(p) = prep_inner {
++        assert_eq!(
++            p.guts().as_slice().len(),
++            prep_rows.checked_mul(prep_w).expect("zerocheck prep size overflow"),
++            "zerocheck preprocessed trace length mismatch for {chip_name}"
++        );
 +    }
 +    if gkr_powers.len() < main_w + prep_w {
 +        return None;

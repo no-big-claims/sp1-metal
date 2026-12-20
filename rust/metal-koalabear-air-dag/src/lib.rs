@@ -318,7 +318,7 @@ impl AirDagContext {
                     "op=air_dag chip={chip_key} pairs={count}/{pairs} offset={offset} ops={} regs={}",
                     program.n_ops, program.regs
                 );
-                queue::submit_stage_or_panic(cb, "air", self.device.name(), &ctx_str);
+                queue::submit_stage_or_panic(cb, "air", self.device.name(), 1, &ctx_str);
             });
 
             stats::record_output(Output::Staged, groups as usize * 3 * 16, 0);

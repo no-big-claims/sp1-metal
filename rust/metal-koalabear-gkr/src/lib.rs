@@ -157,7 +157,7 @@ mod tests {
         enc.set_bytes(4, 16, alpha.as_ptr().cast());
         enc.dispatch_thread_groups(MTLSize::new(1, 1, 1), MTLSize::new(256, 1, 1));
         enc.end_encoding();
-        queue::submit_stage(cb, "logup", ctx.device.name(), "op=gkr-unit-test").unwrap();
+        queue::submit_stage(cb, "logup", ctx.device.name(), 1, "op=gkr-unit-test").unwrap();
 
         let out = unsafe { std::slice::from_raw_parts(b_out.contents().cast::<[u32; 4]>(), 2) };
         assert_eq!(out[0], [KB_ONE, 0, 0, 0]);

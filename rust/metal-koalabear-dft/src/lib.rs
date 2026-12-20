@@ -91,8 +91,8 @@ fn check_enabled() -> bool {
 /// Whether the tiled tail applies: it needs its six stages to be below the ones
 /// the spread already did, and a whole number of tiles in both directions.
 fn tail_applies(n: usize, cols: usize, log_blowup: usize) -> bool {
-    n % TILE_ROWS == 0
-        && cols % TILE_COLS == 0
+    n.is_multiple_of(TILE_ROWS)
+        && cols.is_multiple_of(TILE_COLS)
         && n.trailing_zeros() as usize >= TILE_STAGES + log_blowup
 }
 
@@ -151,7 +151,8 @@ fn encode_dif(
     rows: usize,
     cols: usize,
     log_blowup: usize,
-) {
+) -> usize {
+    let mut dispatches = 0usize;
     let n = rows << log_blowup;
     let log_n = n.trailing_zeros() as usize;
     let mut params = DifParams {
@@ -166,6 +167,7 @@ fn encode_dif(
     enc.set_buffer(2, Some(tw), 0);
     set_params(enc, 3, &params);
     dispatch_2d(enc, cols as u64, rows as u64);
+    dispatches += 1;
 
     let lowest = if tail_applies(n, cols, log_blowup) {
         TILE_STAGES
@@ -181,6 +183,7 @@ fn encode_dif(
         enc.set_buffer(1, Some(tw), 0);
         set_params(enc, 2, &params);
         dispatch_2d(enc, cols as u64, (n / 2) as u64);
+        dispatches += 1;
     }
     while s > lowest {
         params.log_m = (s - 1) as u32;
@@ -189,6 +192,7 @@ fn encode_dif(
         enc.set_buffer(1, Some(tw), 0);
         set_params(enc, 2, &params);
         dispatch_2d(enc, cols as u64, (n / 4) as u64);
+        dispatches += 1;
         s -= 2;
     }
     if lowest > 0 {
@@ -201,7 +205,9 @@ fn encode_dif(
             MTLSize::new((cols / TILE_COLS) as u64, (n / TILE_ROWS) as u64, 1),
             MTLSize::new(THREADS, 1, 1),
         );
+        dispatches += 1;
     }
+    dispatches
 }
 
 /// Whether this call matches the exact KoalaBear BitReversed DFT shape handled on GPU.
@@ -249,33 +255,34 @@ pub unsafe fn coset_dft_into_raw<F: TwoAdicField>(
             return false;
         }
         let ctx = context();
-        assert_eq!(src.len(), rows * cols, "source length mismatch");
-        let n = rows << log_blowup;
-        let total = n * cols;
+        let src_cells = rows.checked_mul(cols).expect("DFT input size overflow");
+        assert_eq!(src.len(), src_cells, "source length mismatch");
+        let n = rows
+            .checked_shl(u32::try_from(log_blowup).expect("log_blowup overflow"))
+            .expect("DFT codeword height overflow");
+        let total = n.checked_mul(cols).expect("DFT codeword size overflow");
+        u32::try_from(cols).expect("DFT column count exceeds u32");
         assert!(dst_cap >= total, "destination has no room for the codeword");
         let _phase = stats::enter(Phase::Commit);
 
-        let in_bytes = rows * cols * 4;
-        let out_bytes = n * cols * 4;
+        let in_bytes = src_cells.checked_mul(4).expect("DFT input bytes overflow");
+        let out_bytes = total.checked_mul(4).expect("DFT output bytes overflow");
         let b_src = nocopy::read_only(
             &ctx.device,
             std::slice::from_raw_parts(src.as_ptr().cast::<u8>(), in_bytes),
         );
-        let (b_dst, direct) = nocopy::write_into(
-            &ctx.device,
-            std::slice::from_raw_parts_mut(dst_ptr.cast::<u8>(), out_bytes),
-        );
+        let (b_dst, direct) = nocopy::write_into_raw(&ctx.device, dst_ptr.cast::<u8>(), out_bytes);
         let tw = twiddles::<F>(ctx, n);
 
         let queue = nocopy::thread_queue(&ctx.device);
         let cb = queue.new_command_buffer();
         let enc = cb.new_compute_command_encoder();
-        encode_dif(enc, ctx, &b_src, &b_dst, &tw, rows, cols, log_blowup);
+        let dispatches = encode_dif(enc, ctx, &b_src, &b_dst, &tw, rows, cols, log_blowup);
         enc.end_encoding();
 
         let context_str =
             format!("op=koalabear_dft rows={rows} cols={cols} log_blowup={log_blowup}");
-        queue::submit_stage_or_panic(cb, "inner-merkle", ctx.device.name(), &context_str);
+        queue::submit_stage_or_panic(cb, "dft", ctx.device.name(), dispatches, &context_str);
 
         if !direct {
             let start = std::time::Instant::now();
@@ -364,8 +371,11 @@ mod tests {
         check_shape(512, 64, 1);
     }
 
+    static HOOK_TEST_LOCK: Mutex<()> = Mutex::new(());
+
     #[test]
-    fn notifies_inner_merkle_dispatch_hook() {
+    fn notifies_dft_dispatch_hook_and_not_inner_merkle() {
+        let _guard = HOOK_TEST_LOCK.lock().unwrap();
         let stages = Arc::new(Mutex::new(Vec::<String>::new()));
         let sink = Arc::clone(&stages);
         metal_dispatch_hooks::set_dispatch_observer(Some(Arc::new(move |dispatch| {
@@ -391,6 +401,48 @@ mod tests {
         }));
         metal_dispatch_hooks::set_dispatch_observer(None);
         assert!(res.expect("DFT dispatch should succeed"));
-        assert!(stages.lock().unwrap().iter().any(|s| s == "inner-merkle"));
+        let observed = stages.lock().unwrap();
+        assert!(
+            observed.iter().any(|s| s == "dft"),
+            "expected dft hook, got {observed:?}"
+        );
+        assert!(
+            !observed.iter().any(|s| s == "inner-merkle"),
+            "standalone DFT must never emit inner-merkle hook, got {observed:?}"
+        );
+    }
+
+    #[test]
+    fn below_cutoff_emits_no_dispatch_hooks() {
+        let _guard = HOOK_TEST_LOCK.lock().unwrap();
+        let stages = Arc::new(Mutex::new(Vec::<String>::new()));
+        let sink = Arc::clone(&stages);
+        metal_dispatch_hooks::set_dispatch_observer(Some(Arc::new(move |dispatch| {
+            sink.lock().unwrap().push(dispatch.stage.to_string());
+            Ok(())
+        })));
+        let rows = 8;
+        let cols = 4;
+        let src = vec![KoalaBear::from_canonical_u32(3); rows * cols];
+        let mut out = Vec::<KoalaBear>::with_capacity((rows << 2) * cols);
+        let ran = unsafe {
+            coset_dft_into_raw(
+                &src,
+                rows,
+                cols,
+                out.as_mut_ptr(),
+                out.capacity(),
+                KoalaBear::one(),
+                2,
+                true,
+                0,
+            )
+        };
+        metal_dispatch_hooks::set_dispatch_observer(None);
+        assert!(!ran, "shape below MIN_CELLS should decline GPU");
+        assert!(
+            stages.lock().unwrap().is_empty(),
+            "declined DFT must emit zero dispatch hooks"
+        );
     }
 }

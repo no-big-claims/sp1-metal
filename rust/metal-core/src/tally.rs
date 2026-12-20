@@ -61,7 +61,6 @@ impl Span {
     ///
     /// Nothing is recorded until [`Span::stop`] is called, so a span that is
     /// dropped instead costs nothing and reports nothing.
-    #[must_use]
     pub fn start(name: &'static str) -> Self {
         Self {
             name,

@@ -22,9 +22,17 @@ use thiserror::Error;
 
 use crate::stats;
 
-/// Error returned when a Metal command buffer fails or a dispatch observer rejects it.
+/// Error returned when a Metal command buffer fails, is empty, or a dispatch observer rejects it.
 #[derive(Debug, Error)]
 pub enum DispatchError {
+    /// Caller attempted to submit a command buffer with zero encoded GPU dispatches.
+    #[error("refusing to submit empty Metal command buffer for stage {stage:?} ({context})")]
+    EmptySubmission {
+        /// Proving stage name.
+        stage: String,
+        /// Caller-supplied dispatch context.
+        context: String,
+    },
     /// Metal did not complete the command buffer cleanly.
     #[error("Metal command failed with status {status:?} ({detail}; {context})")]
     Command {
@@ -165,29 +173,42 @@ pub fn try_submit(cb: &CommandBufferRef, context: &str) -> Result<(f64, f64), Di
 /// Commits `cb`, waits for completion, enforces `MTLCommandBufferStatus::Completed`,
 /// and reports the completed dispatch to `metal-dispatch-hooks`.
 ///
+/// Rejects `dispatches == 0` with [`DispatchError::EmptySubmission`] without
+/// committing `cb` or firing any telemetry hook, so an empty command buffer can
+/// never be recorded as GPU execution evidence.
+///
 /// Returns `(seconds spent waiting, this buffer's GPU seconds)`.
 pub fn submit_stage(
     cb: &CommandBufferRef,
     stage: &str,
     device_name: &str,
+    dispatches: usize,
     context: &str,
 ) -> Result<(f64, f64), DispatchError> {
+    if dispatches == 0 {
+        return Err(DispatchError::EmptySubmission {
+            stage: stage.to_string(),
+            context: context.to_string(),
+        });
+    }
     let timing = try_submit(cb, context)?;
     metal_dispatch_hooks::notify_dispatch_completed(stage, device_name)
         .map_err(DispatchError::Observer)?;
     Ok(timing)
 }
 
-/// Like [`submit_stage`], but panics immediately if Metal or the dispatch observer fails.
+/// Like [`submit_stage`], but panics immediately if Metal or the dispatch observer fails
+/// or if `dispatches == 0`.
 ///
 /// Intended for infallible upstream trait boundaries where silent CPU fallback is forbidden.
 pub fn submit_stage_or_panic(
     cb: &CommandBufferRef,
     stage: &str,
     device_name: &str,
+    dispatches: usize,
     context: &str,
 ) -> (f64, f64) {
-    submit_stage(cb, stage, device_name, context)
+    submit_stage(cb, stage, device_name, dispatches, context)
         .unwrap_or_else(|err| panic!("mandatory Metal dispatch failed for stage {stage:?}: {err}"))
 }
 
@@ -238,7 +259,7 @@ mod tests {
     }
 
     #[test]
-    fn submit_stage_reports_to_dispatch_observer_and_records_gpu_time() {
+    fn submit_stage_rejects_empty_submission_without_notifying_observer() {
         let _guard = HOOK_TEST_LOCK.lock().unwrap();
         let Some(device) = Device::system_default() else {
             return;
@@ -254,11 +275,58 @@ mod tests {
 
         let queue = device.new_command_queue();
         let cb = queue.new_command_buffer();
-        let result = submit_stage(cb, "inner-merkle", device.name(), "op=noop-test");
+        let result = submit_stage(cb, "logup", device.name(), 0, "op=empty-test");
         metal_dispatch_hooks::set_dispatch_observer(None);
 
-        let (wall, _gpu) = result.expect("empty command buffer should complete");
+        assert!(
+            matches!(result, Err(DispatchError::EmptySubmission { ref stage, .. }) if stage == "logup"),
+            "expected EmptySubmission error, got {result:?}"
+        );
+        assert!(
+            events.lock().unwrap().is_empty(),
+            "empty submission must never emit a dispatch hook"
+        );
+    }
+
+    #[test]
+    fn submit_stage_reports_to_dispatch_observer_and_records_gpu_time() {
+        let _guard = HOOK_TEST_LOCK.lock().unwrap();
+        let Some(device) = Device::system_default() else {
+            return;
+        };
+        let events = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+        let sink = Arc::clone(&events);
+        metal_dispatch_hooks::set_dispatch_observer(Some(Arc::new(move |dispatch| {
+            sink.lock()
+                .unwrap()
+                .push((dispatch.stage.to_string(), dispatch.device.to_string()));
+            Ok(())
+        })));
+
+        let src = "kernel void write_one(device uint* out [[buffer(0)]], uint gid [[thread_position_in_grid]]) { if (gid == 0) out[0] = 1u; }";
+        let library = device
+            .new_library_with_source(src, &metal::CompileOptions::new())
+            .expect("compile test kernel");
+        let f = library.get_function("write_one", None).expect("kernel");
+        let pso = device
+            .new_compute_pipeline_state_with_function(&f)
+            .expect("pipeline");
+        let out = device.new_buffer(4, metal::MTLResourceOptions::StorageModeShared);
+
+        let queue = device.new_command_queue();
+        let cb = queue.new_command_buffer();
+        let enc = cb.new_compute_command_encoder();
+        enc.set_compute_pipeline_state(&pso);
+        enc.set_buffer(0, Some(&out), 0);
+        enc.dispatch_threads(metal::MTLSize::new(1, 1, 1), metal::MTLSize::new(1, 1, 1));
+        enc.end_encoding();
+
+        let result = submit_stage(cb, "inner-merkle", device.name(), 1, "op=real-test");
+        metal_dispatch_hooks::set_dispatch_observer(None);
+
+        let (wall, _gpu) = result.expect("non-empty command buffer should complete");
         assert!(wall >= 0.0);
+        assert_eq!(unsafe { *out.contents().cast::<u32>() }, 1);
         let recorded = events.lock().unwrap();
         assert_eq!(
             recorded.as_slice(),
@@ -278,7 +346,7 @@ mod tests {
 
         let queue = device.new_command_queue();
         let cb = queue.new_command_buffer();
-        let result = submit_stage(cb, "logup", device.name(), "op=observer-err-test");
+        let result = submit_stage(cb, "logup", device.name(), 1, "op=observer-err-test");
         metal_dispatch_hooks::set_dispatch_observer(None);
 
         match result {

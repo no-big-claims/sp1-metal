@@ -1,10 +1,29 @@
 # SP1 v6 Metal Cargo Overlay
 
-This repository provides a minimal Cargo overlay for SP1 6.2.2 / SLOP 6.5.0 on
-Apple Silicon (`aarch64-apple-darwin`) without modifying upstream verifier or
-guest circuit semantics.
+This repository provides minimal Cargo overlays for Apple Silicon
+(`aarch64-apple-darwin`) without modifying upstream verifier or guest circuit
+semantics:
+
+- **`sp1-6.2.2-slop-6.5.0` (default):** SP1 6.2.2 / SLOP 6.5.0 with 4 patches
+  (outer BN254 Merkle, inner KoalaBear Merkle, LogUp/GKR, generic AIR zerocheck,
+  wrap-PK cache, native Gnark Metal helper).
+- **`sp1-6.4.0-slop-6.4.0`:** Combined SP1 6.4.0 / SLOP 6.4.0 overlay with 8
+  patches pairing the No Big Claims outer Groth16 & integrity stack (upgraded to
+  single-submission whole-tree outer BN254 Merkle, wrap-PK cache, native Gnark
+  Metal helper, mandatory GPU execution with zero `SP1_METAL_*` env toggles,
+  strict `MTLCommandBufferStatus` + `NSError` checks, and `metal-dispatch-hooks`
+  telemetry) with a hardened Hashberg `v1.0.0` inner Metal engine (`metal-core`,
+  GPU Reed–Solomon DFT, single-submission inner KoalaBear Merkle, batched
+  LogUp/GKR + GPU first-layer/transitions/folds, CPU multilinear/basefold
+  speedups, `p3-uni-stark` preprocessed-column fix) and a build-time embedded
+  register-allocated Metal DAG AIR evaluator (`rust/metal-koalabear-air-dag`)
+  covering all 268 SP1 6.4.0 chip variants with zero runtime shader compilation
+  and zero CPU fallback. See
+  [`backends/sp1-6.4.0-slop-6.4.0/PROVENANCE.md`](../backends/sp1-6.4.0-slop-6.4.0/PROVENANCE.md).
 
 ## Accelerated prover stages
+
+### `sp1-6.2.2-slop-6.5.0`
 
 1. **Inner KoalaBear Poseidon2 Merkle hashing** (`rust/metal-koalabear-poseidon2`, patched into `slop-merkle-tree` 6.5.0, enabled via `SP1_METAL_INNER_MERKLE=1`).
 2. **Outer BN254 Poseidon2 Merkle hashing** (`rust/metal-bn254-poseidon2`, patched into `slop-merkle-tree` 6.5.0, enabled via `SP1_METAL_OUTER_MERKLE=1`).
@@ -13,22 +32,33 @@ guest circuit semantics.
 5. **Native Groth16 BN254 MSM wrapping** (`verification/gnark-metal` + [Gnark Metal](https://github.com/no-big-claims/gnark-metal), invoked directly by patched `sp1-recursion-gnark-ffi` 6.5.0 without Docker).
 6. **Wrap proving-key caching** (patched into `sp1-prover` 6.2.2).
 
+### `sp1-6.4.0-slop-6.4.0` (always-on Metal, no `SP1_METAL_*` toggles required)
+
+1. **GPU Reed–Solomon DFT & single-submission inner KoalaBear Merkle** (`rust/metal-koalabear-dft`, `rust/metal-koalabear-commit`, patched into `slop-dft` 6.4.0 and `sp1-hypercube` 6.4.0; telemetry stage `inner-merkle`).
+2. **Single-submission whole-tree outer BN254 Poseidon2 Merkle** (`rust/metal-bn254-poseidon2::build_tree_raw`, patched into `slop-merkle-tree` 6.4.0; telemetry stage `outer-merkle`).
+3. **Batched LogUp / GKR + GPU first-layer, transitions, and folds** (`rust/metal-koalabear-gkr`, patched into `sp1-hypercube` 6.4.0; telemetry stage `logup`).
+4. **Embedded register-allocated Metal DAG AIR zerocheck** (`rust/metal-koalabear-air-dag`, patched into `sp1-hypercube` 6.4.0 + `p3-uni-stark` 0.4.3-succinct preprocessed-column fix; telemetry stage `air`).
+5. **Multilinear / BaseFold CPU scheduling improvements** (patched into `slop-multilinear` 6.4.0 and `slop-basefold-prover` 6.4.0).
+6. **Wrap proving-key caching & native Groth16 BN254 MSM wrapping** (patched into `sp1-prover` 6.4.0 and `sp1-recursion-gnark-ffi` 6.4.0; telemetry stage `gnark-msm`).
+
 ## Preparing the overlay
 
 ```sh
 sp1-metal overlay prepare \
   --repo-root /path/to/sp1-metal \
+  --spec sp1-6.4.0-slop-6.4.0 \
   --out /absolute/path/to/overlay
 ```
 
-Or run `python3 packaging/overlay.py prepare --out /absolute/path/to/overlay` directly.
+Omit `--spec` (or pass `--spec sp1-6.2.2-slop-6.5.0`) for the default SP1 6.2.2
+overlay. Or run `python3 packaging/overlay.py prepare --spec <id> --out /absolute/path/to/overlay`
+directly.
 
-`overlay.py` verifies the exact SHA-256 digests of the four pinned upstream
-crates.io archives (`backends/sp1-6.2.2-slop-6.5.0/overlay.json`), extracts them
-safely, applies the four patches with zero fuzz, binds the local Metal kernel
-crates, and prints a `[patch.crates-io]` block. Append that block to your
-workspace `Cargo.toml` and build with plain `cargo build --release` or
-`cargo test`.
+`overlay.py` verifies the exact SHA-256 digests of the pinned upstream crates.io
+archives (`backends/<spec>/overlay.json`), extracts them safely, applies every
+patch with zero fuzz, binds the local Metal kernel crates, and prints a
+`[patch.crates-io]` block. Append that block to your workspace `Cargo.toml` and
+build with plain `cargo build --release` or `cargo test`.
 
 Pass `--emit-receipt` to also hash the generated overlay tree and write an
 `overlay.json` build receipt (`sp1-metal.overlay.v3`) recording the upstream

@@ -11,11 +11,16 @@
 > - **Hardware testing:** testing across M1 / M2 / M3 / M4 Macs and different unified memory sizes (16 GB to 192 GB), especially under large MSMs / multi-shard proofs.
 > - Please open an issue or PR for bugs, test reports, or benchmark results.
 
-SP1 Metal accelerates selected stages of the SP1 prover on Apple Silicon using Metal kernels and a native Gnark helper. Upstream SP1 6.2.2 uses BN254 for its Groth16 wrapper. The KoalaBear AIR, LogUp, and Poseidon2 Metal kernels accelerate the STARK stages independently of that wrapper.
+SP1 Metal accelerates selected stages of the SP1 prover on Apple Silicon using Metal kernels and a native Gnark helper. Upstream SP1 uses BN254 for its Groth16 wrapper. The KoalaBear AIR, LogUp/GKR, Reed–Solomon DFT, and Poseidon2 Metal kernels accelerate the STARK stages independently of that wrapper.
 
 The Groth16 wrapper fetches [Gnark Metal](https://github.com/no-big-claims/gnark-metal) at the commit in [the dependency lock](packaging/gnark-metal.lock.json). Generic gnark circuits can use that project directly.
 
-The Cargo overlay pins upstream SP1 6.2.2 / SLOP 6.5.0 crate archives, applies four focused Metal patches, and lets you build with plain `cargo build` or `cargo test`. Note that [two open Plonky3 advisories](SECURITY.md#sp1-622-and-slop-650) affect the upstream SP1 6.2.2 / SLOP 6.5.0 dependency set. See the [overlay guide](docs/sp1-v6-metal-overlay.md).
+Two side-by-side Cargo overlay specs are provided:
+
+- **`sp1-6.2.2-slop-6.5.0` (default):** Pins upstream SP1 6.2.2 / SLOP 6.5.0 crate archives with four Metal patches (controlled via `SP1_METAL_*=1` env toggles).
+- **`sp1-6.4.0-slop-6.4.0`:** Combined SP1 6.4.0 / SLOP 6.4.0 backend pairing the No Big Claims outer Groth16 & integrity stack (upgraded to single-submission whole-tree outer BN254 Merkle, wrap-PK cache, native Gnark Metal helper, mandatory GPU execution with zero `SP1_METAL_*` env toggles, strict `MTLCommandBufferStatus` + `NSError` diagnostics, and `metal-dispatch-hooks` telemetry) with a hardened Hashberg `v1.0.0` inner Metal engine (GPU Reed–Solomon DFT, single-submission inner KoalaBear Merkle, batched LogUp/GKR + GPU first-layer/transitions/folds, CPU multilinear/basefold scheduling speedups, `p3-uni-stark` preprocessed-column fix) and a build-time embedded register-allocated Metal DAG AIR evaluator (`rust/metal-koalabear-air-dag`) covering all 268 SP1 6.4.0 chip variants with zero runtime shader compilation and zero CPU fallback. See [`backends/sp1-6.4.0-slop-6.4.0/PROVENANCE.md`](backends/sp1-6.4.0-slop-6.4.0/PROVENANCE.md).
+
+Note that [two open Plonky3 advisories](SECURITY.md#sp1-622-and-slop-650) affect the upstream `0.4.3-succinct` Plonky3 dependency set in both overlays. See the [overlay guide](docs/sp1-v6-metal-overlay.md).
 
 ## Quick start
 
@@ -52,7 +57,23 @@ Then build normally with `cargo build --release` and enable the Metal stages at 
 
 ## Benchmarks
 
-### Latest verified Groth16 run
+### Combined `sp1-6.4.0-slop-6.4.0` vs `sp1-6.2.2-slop-6.5.0` (Apple M2 Ultra, 64 GiB)
+
+Measured on 19–20 December 2026 on an **Apple M2 Ultra** (64 GiB unified memory) with the SHA-256 preimage guest (`78,968,396` guest instructions for the 1 MiB input, v6.1.0 Groth16 circuit with `15,972,262` constraints, `RAYON_NUM_THREADS=8`, `SHARD_SIZE=1048576`). Every proof was independently verified by the unmodified upstream verifier (`sp1-verifier` + `gnark`), which accepted the proof and rejected both tampered public values and a wrong verification key.
+
+| Workload | Backend | `prove` total | `start → shrink` | `shrink → wrap` (`prove wrap`) | `prove groth16` | Peak RSS | Verified Metal hooks |
+|---|---|---:|---:|---:|---:|---:|---|
+| 43 B `groth16` | `6.2.2` (Dec 12) | 97.1 s | ~49.9 s | ~20.3 s (`20.3 s`) | 26.9 s | — | `air=638, logup=16383, inner=1961, outer=344, gnark=60` |
+| 43 B `groth16` | **`6.4.0` (zero `SP1_METAL_*` env)** | **74.5 s** | **21.2 s** | **22.8 s** (`17.8 s`) | 30.1 s | 12.3 GiB | `air=742, logup=3439, inner=180, outer=23, gnark=60` |
+| 1 MiB `compressed` | `6.2.2` (prior) | 734 s | — | — | — | — | 4 Global AIR failures on repeat |
+| 1 MiB `compressed` | **`6.4.0`** | **426.0 s** (`7m 06s`) | — | — | — | **14.89 GiB** | `air=6819, logup=24634, inner=1224` (0 errors) |
+| 1 MiB `groth16` | `6.2.2` baseline (`69cbf06`) | 658.0 s (`10m 58s`) | 603.5 s | 27.4 s (`22.4 s`) | 26.8 s | 28.83 GiB | `air=401, logup=5999, inner=13815, outer=344, gnark=60` |
+| 1 MiB `groth16` | **`6.4.0` Run 1** | **438.0 s** (`7m 18s`) | **381.4 s** | **24.4 s** (`19.4 s`) | 31.7 s | **16.17 GiB** | `air=7046, logup=25573, inner=1252, outer=23, gnark=60` |
+| 1 MiB `groth16` | **`6.4.0` Run 2** | **456.0 s** (`7m 36s`) | **408.3 s** | **19.7 s** (`14.7 s`) | 27.7 s | **20.33 GiB** | `air=7046, logup=25573, inner=1252, outer=23, gnark=60` |
+
+Note: The three 1 MiB `6.4.0` runs completed with zero Metal errors while a separate local background MLX/Qwen3 workload was active on the same machine (`loadavg` 8.7–13.3); idle-GPU times may be lower.
+
+### Latest verified `6.2.2` Groth16 fixture run
 
 On 12 December 2026, the SHA-256 preimage fixture ran on an **Apple M2 Ultra** with 64 GiB of unified memory at `sp1-metal` `7238388` and `gnark-metal` `0d9f080`, using the 43-byte preimage, guest ELF `fe2e4d81686e…`, SP1 6.2.2, SLOP 6.5.0, and the v6.1.0 Groth16 circuit (`15,972,262` constraints). [Fixture source](crates/sp1-metal/tests/sha_preimage_fixture.rs)
 

@@ -485,7 +485,7 @@ fn print_overlay_help() {
     println!("Materialize the patched SP1/SLOP Metal Cargo overlay");
     println!();
     println!("Usage:");
-    println!("  {cli} overlay prepare --repo-root <sp1-metal checkout> --out <dir> [--spec sp1-6.2.2-slop-6.5.0] [--cache <crate-archives>] [--offline] [--emit-receipt] [--json]");
+    println!("  {cli} overlay prepare --repo-root <sp1-metal checkout> --out <dir> [--spec sp1-6.2.2-slop-6.5.0|sp1-6.4.0-slop-6.4.0] [--cache <crate-archives>] [--offline] [--emit-receipt] [--json]");
 }
 
 fn print_gnark_cli_build_helper_help() {

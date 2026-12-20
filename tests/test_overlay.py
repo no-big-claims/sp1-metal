@@ -30,7 +30,9 @@ class OverlayTests(unittest.TestCase):
         self.assertEqual(spec["id"], "sp1-6.4.0-slop-6.4.0")
         self.assertEqual(spec["sp1_version"], "6.4.0")
         self.assertEqual(spec["slop_version"], "6.4.0")
-        self.assertGreaterEqual(len(spec["patches"]), 3)
+        self.assertEqual(len(spec["patches"]), 8)
+        for local_rel in spec["kernel_bindings"].values():
+            self.assertTrue((overlay.ROOT / local_rel / "Cargo.toml").is_file())
         for item in spec["patches"]:
             self.assertTrue((spec_dir / item["patch"]).is_file())
             self.assertNotIn("patch_sha256", item)

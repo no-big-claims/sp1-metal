@@ -19,3 +19,13 @@ This backend combines:
    - `sp1-hypercube-6.4.0-metal.patch` (`src/prover/zerocheck/sum_as_poly.rs` `eq_cache`) — eq-polynomial caching ported from Hashberg `v1.0.0`.
 4. **No Big Claims Metal DAG AIR evaluator** (MIT OR Apache-2.0):
    - `kernels/metal/shaders/koalabear_air_dag.metal`, `rust/metal-koalabear-air-dag`, and `sp1-hypercube-6.4.0-metal.patch` (`src/prover/zerocheck/metal.rs`, `src/prover/zerocheck/sum_as_poly.rs`) — build-time embedded register-allocated Metal DAG evaluator (`zc_dag_{base,ext}_{16,64,256}`) replacing Hashberg's per-chip runtime MSL JIT + CPU fallback. Covers all 268 SP1 6.4.0 chip variants (`RiscvAir`, `CompressAir`, `ShrinkAir`, `WrapAir`) including `Global` and preprocessed chips, with automatic row-pair chunking, zero runtime shader compilation, zero CPU fallback, `NSError` enforcement, and `air` dispatch telemetry.
+
+## Verification summary (Apple M2 Ultra, 64 GiB)
+
+- **Bit-for-bit GPU/CPU parity (`=check` mode):** Verified 43-byte Groth16 end-to-end with `SP1_METAL_ENCODE=check SP1_METAL_MERKLE=check`, `SP1_METAL_GKR_ROUND=check SP1_METAL_FIRST_LAYER=check SP1_METAL_BATCH=check`, and `SP1_METAL_ZEROCHECK=check` (1,814 Metal DAG AIR rounds checked against `ConstraintSumcheckFolder`) with zero mismatches.
+- **Zero-toggle PBT bounded-env check:** Verified 43-byte Groth16 with zero `SP1_METAL_*` environment variables (`prove` 74.5 s; `air=742`, `inner-merkle=180`, `logup=3439`, `outer-merkle=23`, `gnark-msm=60`).
+- **1 MiB SHA-256 (`78,968,396` guest instructions):**
+  - Compressed: `426.0 s` (`7m 06s`), `14.89 GiB` peak RSS (`air=6819`, `inner-merkle=1224`, `logup=24634`), zero Metal errors.
+  - Groth16 Run 1: `438.0 s` (`7m 18s`; `start→shrink 381.4 s`, `shrink→wrap 24.4 s`, `groth16 31.7 s`), `16.17 GiB` peak RSS (`air=7046`, `inner-merkle=1252`, `logup=25573`, `outer-merkle=23`, `gnark-msm=60`).
+  - Groth16 Run 2: `456.0 s` (`7m 36s`; `start→shrink 408.3 s`, `shrink→wrap 19.7 s` / `prove wrap 14.7 s`, `groth16 27.7 s`), `20.33 GiB` peak RSS (same hook counts).
+  - All proofs accepted by the unmodified upstream verifier with tampered public-value and wrong-VK rejection verified.

@@ -1,10 +1,29 @@
 use sha2::{Digest, Sha256};
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Output};
+use std::thread;
+use std::time::Duration;
 
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
+
+/// Retries `Command::output` on transient Linux `ETXTBSY` (`ExecutableFileBusy`)
+/// caused when a freshly copied test executable's write descriptor is briefly
+/// inherited by a concurrently forked sibling test process.
+fn output_retrying_etxtbsy(cmd: &mut Command, label: &str) -> Output {
+    for attempt in 0..20 {
+        match cmd.output() {
+            Ok(out) => return out,
+            Err(err) if err.kind() == io::ErrorKind::ExecutableFileBusy && attempt < 19 => {
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(err) => panic!("{label}: {err:?}"),
+        }
+    }
+    unreachable!()
+}
 
 fn temp_dir(name: &str) -> tempfile::TempDir {
     tempfile::Builder::new()
@@ -326,12 +345,13 @@ fn rust_cli_resolves_package_installed_manifest_without_helper_env() {
     let expected_helper = canonical_string(&helper);
     let expected_manifest = canonical_string(&manifest);
 
-    let output = Command::new(&cli)
-        .args(["gnark-cli", "resolve", "--json", "--require-checksum"])
-        .env_clear()
-        .env("HOME", home.path())
-        .output()
-        .expect("run sp1-metal");
+    let output = output_retrying_etxtbsy(
+        Command::new(&cli)
+            .args(["gnark-cli", "resolve", "--json", "--require-checksum"])
+            .env_clear()
+            .env("HOME", home.path()),
+        "run sp1-metal",
+    );
 
     assert!(
         output.status.success(),
@@ -365,23 +385,24 @@ fn rust_cli_installs_native_helper_into_package_layout_and_resolves_without_env(
 
     let source_helper =
         executable_named(&dir.path().join("download"), "gnark-cli-macos-downloaded");
-    let install = Command::new(&cli)
-        .args([
-            "gnark-cli",
-            "install-helper",
-            "--helper",
-            source_helper.to_str().expect("helper path utf8"),
-            "--artifact-version",
-            "sp1-gnark-v6.1.0-mac",
-            "--source",
-            "rust-test-native-artifact",
-            "--force",
-            "--json",
-        ])
-        .env_clear()
-        .env("HOME", home.path())
-        .output()
-        .expect("install native helper");
+    let install = output_retrying_etxtbsy(
+        Command::new(&cli)
+            .args([
+                "gnark-cli",
+                "install-helper",
+                "--helper",
+                source_helper.to_str().expect("helper path utf8"),
+                "--artifact-version",
+                "sp1-gnark-v6.1.0-mac",
+                "--source",
+                "rust-test-native-artifact",
+                "--force",
+                "--json",
+            ])
+            .env_clear()
+            .env("HOME", home.path()),
+        "install native helper",
+    );
     assert!(
         install.status.success(),
         "{}",
@@ -426,12 +447,13 @@ fn rust_cli_installs_native_helper_into_package_layout_and_resolves_without_env(
     assert_eq!(manifest_json["source"], "rust-test-native-artifact");
     assert_eq!(manifest_json["sha256"], sha256(&helper));
 
-    let resolve = Command::new(&cli)
-        .args(["gnark-cli", "resolve", "--json", "--require-checksum"])
-        .env_clear()
-        .env("HOME", home.path())
-        .output()
-        .expect("resolve package helper");
+    let resolve = output_retrying_etxtbsy(
+        Command::new(&cli)
+            .args(["gnark-cli", "resolve", "--json", "--require-checksum"])
+            .env_clear()
+            .env("HOME", home.path()),
+        "resolve package helper",
+    );
     assert!(
         resolve.status.success(),
         "{}",
@@ -449,19 +471,20 @@ fn rust_cli_installs_native_helper_into_package_layout_and_resolves_without_env(
 
     let circuit_base =
         write_fake_groth16_artifacts(&dir.path().join("sp1-circuits").join("groth16"));
-    let resolve_with_fake_circuits = Command::new(&cli)
-        .args([
-            "gnark-cli",
-            "resolve",
-            "--json",
-            "--require-checksum",
-            "--require-circuit-artifacts",
-        ])
-        .env_clear()
-        .env("HOME", home.path())
-        .env("SP1_GROTH16_CIRCUIT_PATH", &circuit_base)
-        .output()
-        .expect("resolve package helper with fake circuits");
+    let resolve_with_fake_circuits = output_retrying_etxtbsy(
+        Command::new(&cli)
+            .args([
+                "gnark-cli",
+                "resolve",
+                "--json",
+                "--require-checksum",
+                "--require-circuit-artifacts",
+            ])
+            .env_clear()
+            .env("HOME", home.path())
+            .env("SP1_GROTH16_CIRCUIT_PATH", &circuit_base),
+        "resolve package helper with fake circuits",
+    );
     assert!(!resolve_with_fake_circuits.status.success());
     let stderr = String::from_utf8_lossy(&resolve_with_fake_circuits.stderr);
     assert!(stderr.contains("circuit artifacts"), "{stderr}");
@@ -503,35 +526,37 @@ fn rust_cli_resolves_installed_copy_of_external_helper() {
 
     let source_dir = dir.path().join("build-input");
     let source_helper = executable_named(&source_dir, "gnark-cli-macos");
-    let install = Command::new(&cli)
-        .args([
-            "gnark-cli",
-            "install-helper",
-            "--helper",
-            source_helper.to_str().expect("helper path utf8"),
-            "--artifact-version",
-            "sp1-gnark-v6.1.0-mac",
-            "--source",
-            "rust-test-build-artifact",
-            "--force",
-            "--json",
-        ])
-        .env_clear()
-        .env("HOME", &fake_home)
-        .output()
-        .expect("install native helper from external source");
+    let install = output_retrying_etxtbsy(
+        Command::new(&cli)
+            .args([
+                "gnark-cli",
+                "install-helper",
+                "--helper",
+                source_helper.to_str().expect("helper path utf8"),
+                "--artifact-version",
+                "sp1-gnark-v6.1.0-mac",
+                "--source",
+                "rust-test-build-artifact",
+                "--force",
+                "--json",
+            ])
+            .env_clear()
+            .env("HOME", &fake_home),
+        "install native helper from external source",
+    );
     assert!(
         install.status.success(),
         "{}",
         String::from_utf8_lossy(&install.stderr)
     );
 
-    let resolve = Command::new(&cli)
-        .args(["gnark-cli", "resolve", "--json", "--require-checksum"])
-        .env_clear()
-        .env("HOME", &fake_home)
-        .output()
-        .expect("resolve package helper");
+    let resolve = output_retrying_etxtbsy(
+        Command::new(&cli)
+            .args(["gnark-cli", "resolve", "--json", "--require-checksum"])
+            .env_clear()
+            .env("HOME", &fake_home),
+        "resolve package helper",
+    );
     assert!(
         resolve.status.success(),
         "{}",

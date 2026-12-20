@@ -1,12 +1,18 @@
 diff --git a/Cargo.toml b/Cargo.toml
 --- a/Cargo.toml
 +++ b/Cargo.toml
-@@ -64,6 +64,12 @@ features = [
+@@ -64,6 +64,18 @@ features = [
  [dependencies.itertools]
  version = "0.14.0"
  
++[dependencies.metal]
++version = "0.29"
++
 +[dependencies.metal-core]
 +path = "__SP1_METAL_CORE_CRATE__"
++
++[dependencies.metal-koalabear-gkr]
++path = "__SP1_METAL_KOALABEAR_GKR_CRATE__"
 +
 +[dependencies.metal-koalabear-commit]
 +path = "__SP1_METAL_KOALABEAR_COMMIT_CRATE__"
@@ -14,7 +20,3061 @@ diff --git a/Cargo.toml b/Cargo.toml
  [dependencies.num-bigint]
  version = "0.4.6"
  default-features = false
-diff --git a/var/folders/kz/9jp0zd8x45s4mtzdzf3ccnc80000gn/T/tmp54_2ne8m/sp1-hypercube-6.4.0/src/prover/metal_tcs.rs b/src/prover/metal_tcs.rs
+diff --git a/src/lib.rs b/src/lib.rs
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -38,6 +38,8 @@ pub mod shape;
+ mod util;
+ mod verifier;
+ mod word;
++/// Residency accounting for the Metal path.
++pub use metal_core::stats as metal_stats;
+ pub use chip::*;
+ pub use debug::{debug_constraints, debug_constraints_all_chips, DebugConstraintBuilder};
+ pub use folder::*;
+diff --git a/src/logup_gkr/cpu.rs b/src/logup_gkr/cpu.rs
+--- a/src/logup_gkr/cpu.rs
++++ b/src/logup_gkr/cpu.rs
+@@ -1,3 +1,5 @@
++// Origin: hashberg-io/sp1-metal v1.0.0 (ff254ad2eaa0e5af113c4432fee69a86a5034ba5),
++// crates/vendor/sp1-hypercube/src/logup_gkr/cpu.rs (MIT OR Apache-2.0).
+ use std::{
+     collections::{BTreeMap, BTreeSet},
+     marker::PhantomData,
+@@ -148,7 +150,14 @@ impl<F: Field, EF: ExtensionField<F>> LogupGkrCpuCircuit<F, EF> {
+     }
+ }
+ 
+-pub(crate) fn prove_gkr_round<F: Field, EF: ExtensionField<F>, Challenger: FieldChallenger<F>>(
++/// `B` chooses where the round's reduction runs; the caller's choice of prover
++/// carries it through.
++pub(crate) fn prove_gkr_round<
++    F: Field,
++    EF: ExtensionField<F>,
++    Challenger: FieldChallenger<F>,
++    B: crate::LogupRoundOps<F, EF> + crate::LogupRoundOps<EF, EF>,
++>(
+     circuit: GkrCircuitLayer<F, EF>,
+     eval_point: &slop_multilinear::Point<EF>,
+     numerator_eval: EF,
+@@ -163,7 +172,7 @@ pub(crate) fn prove_gkr_round<F: Field, EF: ExtensionField<F>, Challenger: Field
+                 eval_point.split_at(layer.num_interaction_variables);
+             let eq_interaction = Mle::partial_lagrange(&interaction_point);
+             let eq_row = Mle::partial_lagrange(&row_point);
+-            let sumcheck_poly = LogupRoundPolynomial {
++            let sumcheck_poly = LogupRoundPolynomial::<_, _, B> {
+                 layer: PolynomialLayer::CircuitLayer(layer),
+                 eq_row: Arc::new(eq_row),
+                 eq_interaction: Arc::new(eq_interaction),
+@@ -171,6 +180,7 @@ pub(crate) fn prove_gkr_round<F: Field, EF: ExtensionField<F>, Challenger: Field
+                 eq_adjustment: EF::one(),
+                 padding_adjustment: EF::one(),
+                 point: eval_point.clone(),
++                ops: std::marker::PhantomData,
+             };
+             let claim = numerator_eval * lambda + denominator_eval;
+ 
+@@ -192,7 +202,7 @@ pub(crate) fn prove_gkr_round<F: Field, EF: ExtensionField<F>, Challenger: Field
+                 eval_point.split_at(layer.num_interaction_variables);
+             let eq_interaction = Mle::partial_lagrange(&interaction_point);
+             let eq_row = Mle::partial_lagrange(&row_point);
+-            let sumcheck_poly = LogupRoundPolynomial {
++            let sumcheck_poly = LogupRoundPolynomial::<_, _, B> {
+                 layer: PolynomialLayer::CircuitLayer(layer),
+                 eq_row: Arc::new(eq_row),
+                 eq_interaction: Arc::new(eq_interaction),
+@@ -200,6 +210,7 @@ pub(crate) fn prove_gkr_round<F: Field, EF: ExtensionField<F>, Challenger: Field
+                 eq_adjustment: EF::one(),
+                 padding_adjustment: EF::one(),
+                 point: eval_point.clone(),
++                ops: std::marker::PhantomData,
+             };
+             let claim = numerator_eval * lambda + denominator_eval;
+             let (sumcheck_proof, mut openings) = reduce_sumcheck_to_evaluation(
+diff --git a/src/logup_gkr/execution.rs b/src/logup_gkr/execution.rs
+--- a/src/logup_gkr/execution.rs
++++ b/src/logup_gkr/execution.rs
+@@ -1,3 +1,5 @@
++// Origin: hashberg-io/sp1-metal v1.0.0 (ff254ad2eaa0e5af113c4432fee69a86a5034ba5),
++// crates/vendor/sp1-hypercube/src/logup_gkr/execution.rs (MIT OR Apache-2.0).
+ use itertools::Itertools;
+ use rayon::prelude::*;
+ use slop_algebra::{ExtensionField, Field};
+@@ -10,6 +12,25 @@ use crate::{prover::Traces, Interaction};
+ 
+ use super::{LogUpGkrCpuLayer, LogUpGkrOutput, LogupGkrCpuTraceGenerator};
+ 
++/// A vector whose elements are about to be written and are not read first.
++///
++/// The circuit's first layer allocates one of these per chip for the numerators
++/// and one for the denominators, and every cell of both is written before
++/// anything reads them -- by the kernel when the chip goes to the GPU, and by a
++/// `par_chunks_exact_mut` over the whole array when it does not. Filling them
++/// first is a wasted pass over the largest arrays in the phase, and the
++/// denominators are filled with ones rather than zeros, so it is a real loop
++/// rather than a memset.
++#[allow(clippy::uninit_vec)]
++fn uninit_vec<T>(len: usize) -> Vec<T> {
++    let mut v = Vec::with_capacity(len);
++    // SAFETY: `T` is a field element -- a plain array of words with no invalid
++    // bit patterns and no drop glue -- and every element is written before it
++    // is read. See the note above for why that holds on both paths.
++    unsafe { v.set_len(len) };
++    v
++}
++
+ pub(crate) fn generate_interaction_vals<F: Field, EF: ExtensionField<F>>(
+     interaction: &Interaction<F>,
+     preprocessed_row: &[F],
+@@ -110,6 +131,7 @@ impl<F: Field, EF: ExtensionField<F>, A> LogupGkrCpuTraceGenerator<F, EF, A> {
+     #[allow(clippy::too_many_lines)]
+     #[allow(clippy::unused_self)]
+     #[allow(clippy::needless_pass_by_value)]
++    #[allow(clippy::uninit_vec)]
+     pub(crate) fn generate_first_layer(
+         &self,
+         interactions: &BTreeMap<String, Vec<(&Interaction<F>, bool)>>,
+@@ -128,17 +150,52 @@ impl<F: Field, EF: ExtensionField<F>, A> LogupGkrCpuTraceGenerator<F, EF, A> {
+         let betas = Mle::partial_lagrange(&beta_seed).guts().as_slice().to_vec();
+         let mut total_interactions = 0;
+         for (name, interactions) in interactions.iter() {
++                        let chip_started = std::time::Instant::now();
+             let main_trace = main_traces.get(name.as_str()).unwrap().clone();
+             let height = main_trace.num_real_entries();
+ 
+             let preprocessed_trace = preprocessed_traces.get(name.as_str()).cloned();
+             let num_interactions = interactions.len();
+             total_interactions += num_interactions;
+-            let mut numer_evals = vec![F::zero(); height * num_interactions];
+-            let mut denom_evals = vec![EF::one(); height * num_interactions];
++            // Uninitialised, because both paths below write every cell: the
++            // kernel fills the whole array and the CPU loop covers it with
++            // `par_chunks_exact_mut`. Filling first is a wasted pass over the
++            // largest thing this function touches, and the denominators are the
++            // expensive half -- ones rather than zeros, so not a memset.
++            let mut numer_evals = uninit_vec::<F>(height * num_interactions);
++            let mut denom_evals = uninit_vec::<EF>(height * num_interactions);
+ 
+             // println!("preprocessed_trace: {:?}", preprocessed_trace.num_variables());
+-            if height > 0 {
++            // Every cell here is one affine form over a row and a handful of
++            // extension multiplies, with no dependence between cells, so the
++            // whole chip is a single dispatch. The forms are fixed per chip and
++            // go up as a table rather than as generated code.
++                        let on_gpu = height > 0
++                && {
++                    // The slice and the width come from the same place: a
++                    // preprocessed table can be present but empty, and taking
++                    // the width from the padded MLE while taking the values
++                    // from its inner one would let the kernel index past them.
++                    let prep_inner = preprocessed_trace.as_ref().and_then(|p| p.inner().as_ref());
++                    crate::metal::first_layer_chip(
++                        interactions,
++                        main_trace.inner().as_ref().unwrap().guts().as_slice(),
++                        main_trace.num_polynomials(),
++                        prep_inner.map_or(&[][..], |i| i.guts().as_slice()),
++                        prep_inner.map_or(0, |i| i.num_polynomials()),
++                        height,
++                        alpha,
++                        &betas,
++                        &mut numer_evals,
++                        &mut denom_evals,
++                    )
++                };
++            // Under `SP1_METAL_FIRST_LAYER=check` both paths run and the
++            // results are compared, on every chip of a real proof.
++                        let expected = (on_gpu && crate::metal::first_layer_check())
++                .then(|| (numer_evals.clone(), denom_evals.clone()));
++                        let run_cpu = !on_gpu || expected.is_some();
++            if height > 0 && run_cpu {
+                 match preprocessed_trace {
+                     Some(prep) => {
+                         numer_evals
+@@ -219,6 +276,17 @@ impl<F: Field, EF: ExtensionField<F>, A> LogupGkrCpuTraceGenerator<F, EF, A> {
+                 }
+             }
+ 
++                        if let Some((gpu_numer, gpu_denom)) = expected {
++                assert!(
++                    gpu_numer == numer_evals,
++                    "first-layer numerators from the GPU differ from upstream's for chip {name}",
++                );
++                assert!(
++                    gpu_denom == denom_evals,
++                    "first-layer denominators from the GPU differ from upstream's for chip {name}",
++                );
++            }
++
+             let numerator = RowMajorMatrix::new(numer_evals, num_interactions);
+             let denominator = RowMajorMatrix::new(denom_evals, num_interactions);
+             let numer_mle = Mle::from(numerator);
+@@ -238,6 +306,11 @@ impl<F: Field, EF: ExtensionField<F>, A> LogupGkrCpuTraceGenerator<F, EF, A> {
+             denominator_0.push(denom_0);
+             numerator_1.push(numer_1);
+             denominator_1.push(denom_1);
++                        crate::metal::record_gen(
++                usize::from(!on_gpu),
++                height * num_interactions,
++                chip_started.elapsed().as_nanos() as u64,
++            );
+         }
+         let num_interaction_variables = total_interactions.next_power_of_two().ilog2();
+ 
+@@ -267,22 +340,72 @@ impl<F: Field, EF: ExtensionField<F>, A> LogupGkrCpuTraceGenerator<F, EF, A> {
+         let mut denominator_0 = Vec::new();
+         let mut numerator_1 = Vec::new();
+         let mut denominator_1 = Vec::new();
++
++        // The whole layer's chips go to the device in one command buffer and
++        // are waited for once, since the work is the same either way and what a
++        // round trip costs is re-entering a queue three other proving threads
++        // are using. Chips the kernels decline come back as `None` and take the
++        // path below.
++                let from_gpu = {
++            let chips: Vec<_> = itertools::izip!(
++                layer.numerator_0.iter(),
++                layer.denominator_0.iter(),
++                layer.numerator_1.iter(),
++                layer.denominator_1.iter()
++            )
++            .filter_map(|(n0, d0, n1, d1)| {
++                let n0_mle = n0.inner().as_ref()?;
++                Some((
++                    n0_mle.guts().as_slice(),
++                    d0.inner().as_ref().unwrap().guts().as_slice(),
++                    n1.inner().as_ref().unwrap().guts().as_slice(),
++                    d1.inner().as_ref().unwrap().guts().as_slice(),
++                    n0_mle.num_polynomials(),
++                    n0_mle.guts().sizes()[0],
++                    n0.num_real_entries().div_ceil(2),
++                ))
++            })
++            .collect();
++            crate::metal::transition_layer(&chips)
++        };
++                let mut from_gpu = from_gpu.into_iter();
++
+         for (n0_padded, d0_padded, n1_padded, d1_padded) in itertools::izip!(
+             layer.numerator_0.clone(),
+             layer.denominator_0.clone(),
+             layer.numerator_1.clone(),
+             layer.denominator_1.clone()
+         ) {
++                        let chip_started = std::time::Instant::now();
+             let num_interactions = n0_padded.num_polynomials();
+             let row_count = n0_padded.num_real_entries().div_ceil(2);
+             let mut next_n0 = vec![EF::zero(); row_count * num_interactions];
+             let mut next_d0 = vec![EF::one(); row_count * num_interactions];
+             let mut next_n1 = vec![EF::zero(); row_count * num_interactions];
+             let mut next_d1 = vec![EF::one(); row_count * num_interactions];
++                        let mut went_to_gpu = false;
+             if let Some(n0_mle) = n0_padded.inner().as_ref() {
+                 let d0_mle = d0_padded.inner().as_ref().unwrap();
+                 let n1_mle = n1_padded.inner().as_ref().unwrap();
+                 let d1_mle = d1_padded.inner().as_ref().unwrap();
++                // One output cell per thread and no reduction, so this is the
++                // easiest thing in the phase to move; the whole layer went in
++                // one command buffer above, and this takes its chip's share.
++                                let on_gpu = from_gpu
++                    .next()
++                    .flatten()
++                    .map(|(a, b, c, d)| {
++                        next_n0 = a;
++                        next_d0 = b;
++                        next_n1 = c;
++                        next_d1 = d;
++                    })
++                    .is_some();
++                                let _ = (&d0_mle, &n1_mle, &d1_mle);
++                                {
++                    went_to_gpu = on_gpu;
++                }
++                if !on_gpu {
+                 n0_mle
+                     .guts()
+                     .as_slice()
+@@ -346,6 +469,7 @@ impl<F: Field, EF: ExtensionField<F>, A> LogupGkrCpuTraceGenerator<F, EF, A> {
+                             }
+                         },
+                     );
++                }
+             }
+             let next_n0_padded = PaddedMle::padded_with_zeros(
+                 Arc::new(Mle::from(RowMajorMatrix::new(next_n0, num_interactions))),
+@@ -369,6 +493,11 @@ impl<F: Field, EF: ExtensionField<F>, A> LogupGkrCpuTraceGenerator<F, EF, A> {
+             denominator_0.push(next_d0_padded);
+             numerator_1.push(next_n1_padded);
+             denominator_1.push(next_d1_padded);
++                        crate::metal::record_gen(
++                2 + usize::from(!went_to_gpu),
++                row_count * num_interactions,
++                chip_started.elapsed().as_nanos() as u64,
++            );
+         }
+         LogUpGkrCpuLayer {
+             numerator_0,
+diff --git a/src/logup_gkr/logup_poly.rs b/src/logup_gkr/logup_poly.rs
+--- a/src/logup_gkr/logup_poly.rs
++++ b/src/logup_gkr/logup_poly.rs
+@@ -1,249 +1,106 @@
++// Origin: hashberg-io/sp1-metal v1.0.0 (ff254ad2eaa0e5af113c4432fee69a86a5034ba5),
++// crates/vendor/sp1-hypercube/src/logup_gkr/logup_poly.rs (MIT OR Apache-2.0).
++use std::marker::PhantomData;
+ use std::sync::Arc;
+ 
+ use rayon::prelude::*;
+ use slop_algebra::{
+     interpolate_univariate_polynomial, ExtensionField, Field, UnivariatePolynomial,
+ };
+-use slop_multilinear::{Mle, Point};
++use slop_multilinear::{Mle, PaddedMle, Point};
+ use slop_sumcheck::{ComponentPoly, SumcheckPoly, SumcheckPolyBase, SumcheckPolyFirstRound};
+ 
+ use super::{InteractionLayer, LogUpGkrCpuLayer};
+ 
+-/// Polynomial representing a round of the GKR circuit.
+-pub struct LogupRoundPolynomial<F, EF> {
+-    /// The values of the numerator and denominator polynomials
+-    pub layer: PolynomialLayer<F, EF>,
+-    /// The partial lagrange evaluation for the row variables
+-    pub eq_row: Arc<Mle<EF>>,
+-    /// The partial lagrange evaluation for the interaction variables
+-    pub eq_interaction: Arc<Mle<EF>>,
+-    /// The correction term for the eq polynomial.
+-    pub eq_adjustment: EF,
+-    /// The correction term for padding
+-    pub padding_adjustment: EF,
+-    /// The batching factor for the numerator and denominator claims.
+-    pub lambda: EF,
+-    /// The random point for the current GKR round.
+-    pub point: Point<EF>,
+-}
+-
+-/// A layer of the GKR circuit for the `LogupRoundPolynomial`.
+-pub enum PolynomialLayer<F, EF> {
+-    /// A layer of the GKR circuit.
+-    CircuitLayer(LogUpGkrCpuLayer<F, EF>),
+-    /// An interaction layer of the GKR circuit (`num_row_variables` == 1).
+-    InteractionLayer(InteractionLayer<F, EF>),
+-}
+ 
+-impl<F: Field, EF: ExtensionField<F>> SumcheckPolyBase for LogupRoundPolynomial<F, EF> {
+-    fn num_variables(&self) -> u32 {
+-        self.eq_row.num_variables() + self.eq_interaction.num_variables()
++/// The device-dependent half of a logup GKR sumcheck round.
++///
++/// Everything structural about a round is the same wherever the arithmetic
++/// runs: the layer transitions, the padding and eq adjustments, and the
++/// interpolation of the round message from its evaluations. What differs is a
++/// single reduction over the whole layer, and that is where the round's time
++/// goes -- this is the prover's largest phase.
++///
++/// This trait is that boundary, and it is the only thing a backend has to
++/// supply to move the phase off the CPU.
++/// Parameterised by the field pair rather than generic in its method, so an
++/// implementation can be specific to one field and still satisfy the bound
++/// wherever that field is in use.
++pub trait LogupRoundOps<F: Field, K: ExtensionField<F>>: Sized + Send + Sync + 'static {
++    /// The three sums a round message is built from: the batched numerator and
++    /// denominator evaluation at zero, the same at the pair-sum point, and the
++    /// sum of the eq polynomial, which corrects for padded rows.
++    fn round_evals(poly: &LogupRoundPolynomial<F, K, Self>) -> (K, K, K);
++
++    /// Fixes a numerator's last variable. Reads as much data as `round_evals`
++    /// does, so a backend that moves only the reduction leaves half the round
++    /// behind.
++    fn fix_numerator(mle: &PaddedMle<F>, alpha: K) -> PaddedMle<K> {
++        mle.fix_last_variable(alpha)
+     }
+-}
+ 
+-impl<K: Field> ComponentPoly<K> for LogupRoundPolynomial<K, K> {
+-    fn get_component_poly_evals(&self) -> Vec<K> {
+-        match &self.layer {
+-            PolynomialLayer::InteractionLayer(layer) => {
+-                assert_eq!(layer.numerator_0.guts().as_slice().len(), 1);
+-                let numerator_0 = layer.numerator_0.guts().as_slice()[0];
+-                let denominator_0 = layer.denominator_0.guts().as_slice()[0];
+-                let numerator_1 = layer.numerator_1.guts().as_slice()[0];
+-                let denominator_1 = layer.denominator_1.guts().as_slice()[0];
+-                vec![numerator_0, denominator_0, numerator_1, denominator_1]
+-            }
+-            PolynomialLayer::CircuitLayer(_) => unreachable!(),
+-        }
++    /// Fixes a denominator's last variable.
++    fn fix_denominator(mle: &PaddedMle<K>, alpha: K) -> PaddedMle<K> {
++        mle.fix_last_variable(alpha)
+     }
+-}
+ 
+-impl<K: Field> SumcheckPoly<K> for LogupRoundPolynomial<K, K> {
+-    fn fix_last_variable(self, alpha: K) -> Self {
+-        self.fix_t_variables(alpha, 1)
+-    }
+-
+-    fn sum_as_poly_in_last_variable(&self, claim: Option<K>) -> UnivariatePolynomial<K> {
+-        self.sum_as_poly_in_last_t_variables(claim, 1)
++    /// Fixes the last variable of a whole layer at once.
++    ///
++    /// A layer has one polynomial per chip and there are of the order of a
++    /// hundred chips, so a backend that has to synchronise per polynomial pays
++    /// that cost a few hundred times per round. Folding at layer granularity
++    /// lets it pay once. The default does exactly what folding them one at a
++    /// time did.
++    #[allow(clippy::type_complexity)]
++    fn fix_layer(
++        numerators: (&[PaddedMle<F>], &[PaddedMle<F>]),
++        denominators: (&[PaddedMle<K>], &[PaddedMle<K>]),
++        alpha: K,
++    ) -> (Vec<PaddedMle<K>>, Vec<PaddedMle<K>>, Vec<PaddedMle<K>>, Vec<PaddedMle<K>>) {
++        (
++            numerators.0.iter().map(|m| Self::fix_numerator(m, alpha)).collect(),
++            denominators.0.iter().map(|m| Self::fix_denominator(m, alpha)).collect(),
++            numerators.1.iter().map(|m| Self::fix_numerator(m, alpha)).collect(),
++            denominators.1.iter().map(|m| Self::fix_denominator(m, alpha)).collect(),
++        )
+     }
+ }
+ 
+-impl<K: ExtensionField<F>, F: Field> SumcheckPolyFirstRound<K> for LogupRoundPolynomial<F, K> {
+-    type NextRoundPoly = LogupRoundPolynomial<K, K>;
+-    #[allow(clippy::too_many_lines)]
+-    fn fix_t_variables(mut self, alpha: K, t: usize) -> Self::NextRoundPoly {
+-        assert_eq!(t, 1);
+-        // Remove the last coordinate from the point
+-        let last_coordinate = self.point.remove_last_coordinate();
+-        let padding_adjustment = self.padding_adjustment
+-            * (last_coordinate * alpha + (K::one() - last_coordinate) * (K::one() - alpha));
+-        match self.layer {
+-            PolynomialLayer::InteractionLayer(layer) => {
+-                let numerator_0 =
+-                    Arc::new(layer.numerator_0.as_ref().fix_last_variable::<K>(alpha));
+-                let denominator_0 =
+-                    Arc::new(layer.denominator_0.as_ref().fix_last_variable::<K>(alpha));
+-                let numerator_1 =
+-                    Arc::new(layer.numerator_1.as_ref().fix_last_variable::<K>(alpha));
+-                let denominator_1 =
+-                    Arc::new(layer.denominator_1.as_ref().fix_last_variable::<K>(alpha));
+-
+-                let new_layer =
+-                    InteractionLayer { numerator_0, denominator_0, numerator_1, denominator_1 };
+-
+-                let eq_interaction =
+-                    Arc::new(self.eq_interaction.as_ref().fix_last_variable(alpha));
+-
+-                LogupRoundPolynomial {
+-                    layer: PolynomialLayer::InteractionLayer(new_layer),
+-                    eq_row: self.eq_row,
+-                    eq_interaction,
+-                    eq_adjustment: self.eq_adjustment,
+-                    padding_adjustment,
+-                    lambda: self.lambda,
+-                    point: self.point,
+-                }
+-            }
+-            PolynomialLayer::CircuitLayer(layer) => {
+-                if layer.num_row_variables == 1 {
+-                    let numerator_0: Vec<_> = layer
+-                        .numerator_0
+-                        .into_iter()
+-                        .map(|mle| mle.fix_last_variable(alpha))
+-                        .collect();
+-                    let denominator_0: Vec<_> = layer
+-                        .denominator_0
+-                        .into_iter()
+-                        .map(|mle| mle.fix_last_variable(alpha))
+-                        .collect();
+-                    let numerator_1: Vec<_> = layer
+-                        .numerator_1
+-                        .into_iter()
+-                        .map(|mle| mle.fix_last_variable(alpha))
+-                        .collect();
+-                    let denominator_1: Vec<_> = layer
+-                        .denominator_1
+-                        .into_iter()
+-                        .map(|mle| mle.fix_last_variable(alpha))
+-                        .collect();
+-
+-                    let mut numerator_0_interactions: Vec<_> = numerator_0
+-                        .into_iter()
+-                        .flat_map(|mle| mle.eval_at::<K>(&Point::from(vec![])).to_vec())
+-                        .collect();
+-                    numerator_0_interactions
+-                        .resize(1 << layer.num_interaction_variables, K::zero());
+-
+-                    let mut numerator_1_interactions: Vec<_> = numerator_1
+-                        .into_iter()
+-                        .flat_map(|mle| mle.eval_at::<K>(&Point::from(vec![])).to_vec())
+-                        .collect();
+-                    numerator_1_interactions
+-                        .resize(1 << layer.num_interaction_variables, K::zero());
+-
+-                    let mut denominator_0_interactions: Vec<_> = denominator_0
+-                        .into_iter()
+-                        .flat_map(|mle| mle.eval_at::<K>(&Point::from(vec![])).to_vec())
+-                        .collect();
+-                    denominator_0_interactions
+-                        .resize(1 << layer.num_interaction_variables, K::one());
+-
+-                    let mut denominator_1_interactions: Vec<_> = denominator_1
+-                        .into_iter()
+-                        .flat_map(|mle| mle.eval_at::<K>(&Point::from(vec![])).to_vec())
+-                        .collect();
+-                    denominator_1_interactions
+-                        .resize(1 << layer.num_interaction_variables, K::one());
+-
+-                    let numerator_0_mle = Arc::new(Mle::from(numerator_0_interactions));
+-                    let denominator_0_mle = Arc::new(Mle::from(denominator_0_interactions));
+-                    let numerator_1_mle = Arc::new(Mle::from(numerator_1_interactions));
+-                    let denominator_1_mle = Arc::new(Mle::from(denominator_1_interactions));
+-
+-                    let new_layer = InteractionLayer {
+-                        numerator_0: numerator_0_mle,
+-                        denominator_0: denominator_0_mle,
+-                        numerator_1: numerator_1_mle,
+-                        denominator_1: denominator_1_mle,
+-                    };
+-
+-                    let eq_row = Arc::new(self.eq_row.as_ref().fix_last_variable(alpha));
+-
+-                    LogupRoundPolynomial {
+-                        layer: PolynomialLayer::InteractionLayer(new_layer),
+-                        eq_row,
+-                        eq_interaction: self.eq_interaction,
+-                        eq_adjustment: padding_adjustment,
+-                        padding_adjustment: K::one(),
+-                        lambda: self.lambda,
+-                        point: self.point,
+-                    }
+-                } else {
+-                    let numerator_0: Vec<_> = layer
+-                        .numerator_0
+-                        .into_iter()
+-                        .map(|mle| mle.fix_last_variable(alpha))
+-                        .collect();
+-
+-                    let denominator_0: Vec<_> = layer
+-                        .denominator_0
+-                        .into_iter()
+-                        .map(|mle| mle.fix_last_variable(alpha))
+-                        .collect();
++/// The reduction as the CPU prover performs it, over rayon.
++#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
++pub struct CpuRoundOps;
+ 
+-                    let numerator_1: Vec<_> = layer
+-                        .numerator_1
+-                        .into_iter()
+-                        .map(|mle| mle.fix_last_variable(alpha))
+-                        .collect();
+-
+-                    let denominator_1: Vec<_> = layer
+-                        .denominator_1
+-                        .into_iter()
+-                        .map(|mle| mle.fix_last_variable(alpha))
+-                        .collect();
+-
+-                    let eq_row = Arc::new(self.eq_row.as_ref().fix_last_variable(alpha));
+-
+-                    let new_layer = LogUpGkrCpuLayer {
+-                        numerator_0,
+-                        denominator_0,
+-                        numerator_1,
+-                        denominator_1,
+-                        num_row_variables: layer.num_row_variables - 1,
+-                        num_interaction_variables: layer.num_interaction_variables,
+-                    };
++/// Where a GKR round runs unless a caller says otherwise.
++///
++/// Every type that carries a round backend defaults to this, so turning the
++/// `metal` feature on moves the phase to the GPU without a single type changing
++/// anywhere downstream — including in crates that never mention this one.
++pub type DefaultRoundOps = super::metal::MetalRoundOps;
+ 
+-                    LogupRoundPolynomial {
+-                        layer: PolynomialLayer::CircuitLayer(new_layer),
+-                        eq_row,
+-                        eq_interaction: self.eq_interaction,
+-                        eq_adjustment: self.eq_adjustment,
+-                        padding_adjustment,
+-                        lambda: self.lambda,
+-                        point: self.point,
+-                    }
+-                }
+-            }
+-        }
++impl<F: Field, K: ExtensionField<F>> LogupRoundOps<F, K> for CpuRoundOps {
++    fn round_evals(poly: &LogupRoundPolynomial<F, K, Self>) -> (K, K, K) {
++        cpu_round_evals(poly)
+     }
++}
+ 
+-    #[allow(clippy::too_many_lines)]
+-    fn sum_as_poly_in_last_t_variables(
+-        &self,
+-        claim: Option<K>,
+-        t: usize,
+-    ) -> UnivariatePolynomial<K> {
+-        assert_eq!(t, 1);
+-        let claim = claim.unwrap();
+-
+-        let (mut eval_zero, mut eval_half, eq_sum) = match &self.layer {
++/// The reduction as the CPU prover performs it, as a free function generic in
++/// the backend marker, so that a backend can defer to it for the layer shapes
++/// it does not handle itself.
++#[allow(clippy::too_many_lines)]
++pub fn cpu_round_evals<F, K, B>(poly: &LogupRoundPolynomial<F, K, B>) -> (K, K, K)
++where
++    F: Field,
++    K: ExtensionField<F>,
++{
++    {
++        let (eval_zero, eval_half, eq_sum) = match &poly.layer {
+             PolynomialLayer::InteractionLayer(layer) => {
+                 let numerator_0 = layer.numerator_0.clone();
+                 let numerator_1 = layer.numerator_1.clone();
+                 let denominator_0 = layer.denominator_0.clone();
+                 let denominator_1 = layer.denominator_1.clone();
+-                let eq_interaction = self.eq_interaction.clone();
+-                let lambda = self.lambda;
++                let eq_interaction = poly.eq_interaction.clone();
++                let lambda = poly.lambda;
+                 let numerator_eval_0 = numerator_0
+                     .guts()
+                     .as_slice()
+@@ -316,11 +173,11 @@ impl<K: ExtensionField<F>, F: Field> SumcheckPolyFirstRound<K> for LogupRoundPol
+                 let numerator_1 = layer.numerator_1.clone();
+                 let denominator_0 = layer.denominator_0.clone();
+                 let denominator_1 = layer.denominator_1.clone();
+-                let eq_row = self.eq_row.clone();
++                let eq_row = poly.eq_row.clone();
+                 // println!("eq_row.num_non_zero_entries(): {:?}", eq_row.num_non_zero_entries());
+                 assert!(eq_row.num_non_zero_entries().is_multiple_of(2));
+-                let eq_interaction = self.eq_interaction.clone();
+-                let lambda = self.lambda;
++                let eq_interaction = poly.eq_interaction.clone();
++                let lambda = poly.lambda;
+ 
+                 let mut interaction_offset = 0;
+                 let mut eval_0 = K::zero();
+@@ -516,6 +373,217 @@ impl<K: ExtensionField<F>, F: Field> SumcheckPolyFirstRound<K> for LogupRoundPol
+                 (eval_0, eval_half, eq_sum)
+             }
+         };
++        (eval_zero, eval_half, eq_sum)
++    }
++}
++
++/// Polynomial representing a round of the GKR circuit.
++///
++/// `B` selects where the round's reduction runs; it defaults to the CPU, so
++/// every existing use of this type is unchanged.
++pub struct LogupRoundPolynomial<F, EF, B = DefaultRoundOps> {
++    /// The values of the numerator and denominator polynomials
++    pub layer: PolynomialLayer<F, EF>,
++    /// The partial lagrange evaluation for the row variables
++    pub eq_row: Arc<Mle<EF>>,
++    /// The partial lagrange evaluation for the interaction variables
++    pub eq_interaction: Arc<Mle<EF>>,
++    /// The correction term for the eq polynomial.
++    pub eq_adjustment: EF,
++    /// The correction term for padding
++    pub padding_adjustment: EF,
++    /// The batching factor for the numerator and denominator claims.
++    pub lambda: EF,
++    /// The random point for the current GKR round.
++    pub point: Point<EF>,
++    /// Where the round's reduction runs.
++    pub ops: PhantomData<B>,
++}
++
++/// A layer of the GKR circuit for the `LogupRoundPolynomial`.
++pub enum PolynomialLayer<F, EF> {
++    /// A layer of the GKR circuit.
++    CircuitLayer(LogUpGkrCpuLayer<F, EF>),
++    /// An interaction layer of the GKR circuit (`num_row_variables` == 1).
++    InteractionLayer(InteractionLayer<F, EF>),
++}
++
++impl<F: Field, EF: ExtensionField<F>, B: LogupRoundOps<F, EF>> SumcheckPolyBase
++    for LogupRoundPolynomial<F, EF, B>
++{
++    fn num_variables(&self) -> u32 {
++        self.eq_row.num_variables() + self.eq_interaction.num_variables()
++    }
++}
++
++impl<K: Field, B: LogupRoundOps<K, K>> ComponentPoly<K> for LogupRoundPolynomial<K, K, B> {
++    fn get_component_poly_evals(&self) -> Vec<K> {
++        match &self.layer {
++            PolynomialLayer::InteractionLayer(layer) => {
++                assert_eq!(layer.numerator_0.guts().as_slice().len(), 1);
++                let numerator_0 = layer.numerator_0.guts().as_slice()[0];
++                let denominator_0 = layer.denominator_0.guts().as_slice()[0];
++                let numerator_1 = layer.numerator_1.guts().as_slice()[0];
++                let denominator_1 = layer.denominator_1.guts().as_slice()[0];
++                vec![numerator_0, denominator_0, numerator_1, denominator_1]
++            }
++            PolynomialLayer::CircuitLayer(_) => unreachable!(),
++        }
++    }
++}
++
++impl<K: Field, B: LogupRoundOps<K, K>> SumcheckPoly<K> for LogupRoundPolynomial<K, K, B> {
++    fn fix_last_variable(self, alpha: K) -> Self {
++        self.fix_t_variables(alpha, 1)
++    }
++
++    fn sum_as_poly_in_last_variable(&self, claim: Option<K>) -> UnivariatePolynomial<K> {
++        self.sum_as_poly_in_last_t_variables(claim, 1)
++    }
++}
++
++impl<K: ExtensionField<F>, F: Field, B: LogupRoundOps<F, K> + LogupRoundOps<K, K>>
++    SumcheckPolyFirstRound<K> for LogupRoundPolynomial<F, K, B>
++{
++    type NextRoundPoly = LogupRoundPolynomial<K, K, B>;
++    #[allow(clippy::too_many_lines)]
++    fn fix_t_variables(mut self, alpha: K, t: usize) -> Self::NextRoundPoly {
++        assert_eq!(t, 1);
++        // Remove the last coordinate from the point
++        let last_coordinate = self.point.remove_last_coordinate();
++        let padding_adjustment = self.padding_adjustment
++            * (last_coordinate * alpha + (K::one() - last_coordinate) * (K::one() - alpha));
++        match self.layer {
++            PolynomialLayer::InteractionLayer(layer) => {
++                let numerator_0 =
++                    Arc::new(layer.numerator_0.as_ref().fix_last_variable::<K>(alpha));
++                let denominator_0 =
++                    Arc::new(layer.denominator_0.as_ref().fix_last_variable::<K>(alpha));
++                let numerator_1 =
++                    Arc::new(layer.numerator_1.as_ref().fix_last_variable::<K>(alpha));
++                let denominator_1 =
++                    Arc::new(layer.denominator_1.as_ref().fix_last_variable::<K>(alpha));
++
++                let new_layer =
++                    InteractionLayer { numerator_0, denominator_0, numerator_1, denominator_1 };
++
++                let eq_interaction =
++                    Arc::new(self.eq_interaction.as_ref().fix_last_variable(alpha));
++
++                LogupRoundPolynomial {
++                    layer: PolynomialLayer::InteractionLayer(new_layer),
++                    eq_row: self.eq_row,
++                    eq_interaction,
++                    eq_adjustment: self.eq_adjustment,
++                    padding_adjustment,
++                    lambda: self.lambda,
++                    point: self.point,
++                    ops: PhantomData,
++                }
++            }
++            PolynomialLayer::CircuitLayer(layer) => {
++                if layer.num_row_variables == 1 {
++                    let (numerator_0, denominator_0, numerator_1, denominator_1) = B::fix_layer(
++                        (&layer.numerator_0, &layer.numerator_1),
++                        (&layer.denominator_0, &layer.denominator_1),
++                        alpha,
++                    );
++
++                    let mut numerator_0_interactions: Vec<_> = numerator_0
++                        .into_iter()
++                        .flat_map(|mle| mle.eval_at::<K>(&Point::from(vec![])).to_vec())
++                        .collect();
++                    numerator_0_interactions
++                        .resize(1 << layer.num_interaction_variables, K::zero());
++
++                    let mut numerator_1_interactions: Vec<_> = numerator_1
++                        .into_iter()
++                        .flat_map(|mle| mle.eval_at::<K>(&Point::from(vec![])).to_vec())
++                        .collect();
++                    numerator_1_interactions
++                        .resize(1 << layer.num_interaction_variables, K::zero());
++
++                    let mut denominator_0_interactions: Vec<_> = denominator_0
++                        .into_iter()
++                        .flat_map(|mle| mle.eval_at::<K>(&Point::from(vec![])).to_vec())
++                        .collect();
++                    denominator_0_interactions
++                        .resize(1 << layer.num_interaction_variables, K::one());
++
++                    let mut denominator_1_interactions: Vec<_> = denominator_1
++                        .into_iter()
++                        .flat_map(|mle| mle.eval_at::<K>(&Point::from(vec![])).to_vec())
++                        .collect();
++                    denominator_1_interactions
++                        .resize(1 << layer.num_interaction_variables, K::one());
++
++                    let numerator_0_mle = Arc::new(Mle::from(numerator_0_interactions));
++                    let denominator_0_mle = Arc::new(Mle::from(denominator_0_interactions));
++                    let numerator_1_mle = Arc::new(Mle::from(numerator_1_interactions));
++                    let denominator_1_mle = Arc::new(Mle::from(denominator_1_interactions));
++
++                    let new_layer = InteractionLayer {
++                        numerator_0: numerator_0_mle,
++                        denominator_0: denominator_0_mle,
++                        numerator_1: numerator_1_mle,
++                        denominator_1: denominator_1_mle,
++                    };
++
++                    let eq_row = Arc::new(self.eq_row.as_ref().fix_last_variable(alpha));
++
++                    LogupRoundPolynomial {
++                        layer: PolynomialLayer::InteractionLayer(new_layer),
++                        eq_row,
++                        eq_interaction: self.eq_interaction,
++                        eq_adjustment: padding_adjustment,
++                        padding_adjustment: K::one(),
++                        lambda: self.lambda,
++                        point: self.point,
++                        ops: PhantomData,
++                    }
++                } else {
++                    let (numerator_0, denominator_0, numerator_1, denominator_1) = B::fix_layer(
++                        (&layer.numerator_0, &layer.numerator_1),
++                        (&layer.denominator_0, &layer.denominator_1),
++                        alpha,
++                    );
++
++                    let eq_row = Arc::new(self.eq_row.as_ref().fix_last_variable(alpha));
++
++                    let new_layer = LogUpGkrCpuLayer {
++                        numerator_0,
++                        denominator_0,
++                        numerator_1,
++                        denominator_1,
++                        num_row_variables: layer.num_row_variables - 1,
++                        num_interaction_variables: layer.num_interaction_variables,
++                    };
++
++                    LogupRoundPolynomial {
++                        layer: PolynomialLayer::CircuitLayer(new_layer),
++                        eq_row,
++                        eq_interaction: self.eq_interaction,
++                        eq_adjustment: self.eq_adjustment,
++                        padding_adjustment,
++                        lambda: self.lambda,
++                        point: self.point,
++                        ops: PhantomData,
++                    }
++                }
++            }
++        }
++    }
++
++    #[allow(clippy::too_many_lines)]
++    fn sum_as_poly_in_last_t_variables(
++        &self,
++        claim: Option<K>,
++        t: usize,
++    ) -> UnivariatePolynomial<K> {
++        assert_eq!(t, 1);
++        let claim = claim.unwrap();
++
++        let (mut eval_zero, mut eval_half, eq_sum) = B::round_evals(self);
+ 
+         // Correct the evaluations by the sum of the eq polynomial, which accounts for the
+         // contribution of padded row for the denominator expression
+@@ -694,6 +762,7 @@ mod tests {
+             padding_adjustment: EF::one(),
+             lambda,
+             point: poly_point,
++            ops: PhantomData::<CpuRoundOps>,
+         };
+ 
+         let PolynomialLayer::CircuitLayer(layer) = &first_polynomial.layer else {
+@@ -830,6 +899,7 @@ mod tests {
+             padding_adjustment: EF::one(),
+             lambda,
+             point: poly_point.clone(),
++            ops: PhantomData::<CpuRoundOps>,
+         };
+ 
+         let total_eq = Mle::partial_lagrange(&poly_point);
+@@ -1172,7 +1242,7 @@ mod tests {
+         let mut eval_point = first_eval_point.clone();
+ 
+         for layer in layers {
+-            let round_proof = prove_gkr_round(
++            let round_proof = prove_gkr_round::<_, _, _, CpuRoundOps>(
+                 layer,
+                 &eval_point,
+                 numerator_eval,
+diff --git a/var/folders/kz/9jp0zd8x45s4mtzdzf3ccnc80000gn/T/tmpkvtonuil/sp1-hypercube-6.4.0/src/logup_gkr/metal.rs b/src/logup_gkr/metal.rs
+new file mode 100644
+--- /dev/null
++++ b/src/logup_gkr/metal.rs
+@@ -0,0 +1,2111 @@
++// SPDX-License-Identifier: MIT OR Apache-2.0
++// Origin: hashberg-io/sp1-metal v1.0.0 (ff254ad2eaa0e5af113c4432fee69a86a5034ba5),
++// crates/vendor/sp1-hypercube/src/logup_gkr/metal.rs — hardened by No Big Claims
++// with build-time embedded metallib (metal-koalabear-gkr), mandatory GPU execution
++// (no CPU disable switches), NSError completion checks, and metal-dispatch-hooks.
++#![allow(missing_docs, unused_unsafe, dead_code)]
++//! A Metal implementation of the logup GKR round.
++//!
++//! Lives inside the fork rather than beside it so that `DefaultRoundOps` can
++//! point at it under the `metal` feature. That is what lets an existing prover
++//! -- sp1-sdk's included -- run its GKR rounds on the GPU without a single type
++//! changing anywhere downstream.
++//!
++//! The fork in `crates/vendor/sp1-hypercube` names one boundary,
++//! `LogupRoundOps`, at the place where a GKR round's time goes: three sums over
++//! the layer, from which the round message is interpolated. Everything else
++//! about a round is arithmetic on three field elements and stays where it is.
++//! This crate supplies that reduction on the GPU.
++//!
++//! Two things make the integration cheap. `KoalaBear` is `repr(transparent)`
++//! over its Montgomery word and `BinomialExtensionField` is `repr(C)` over an
++//! array of them, so a slice of field elements is already a slice of the words
++//! a kernel reads — there is no conversion. And unified memory means the only
++//! question is whether the pages can be handed to Metal directly; see
++//! [`upload`].
++//!
++//! The interaction layers — the rounds after the row variables are exhausted,
++//! where the whole layer is one row — are left to the CPU. They are small by
++//! construction, and the point of moving a phase to the GPU is the part that is
++//! not.
++
++use rayon::prelude::*;
++use std::cell::RefCell;
++use std::sync::{Arc, Mutex, OnceLock};
++
++use metal::{Buffer, CommandQueue, ComputePipelineState, Device, MTLResourceOptions, MTLSize};
++use slop_algebra::{AbstractExtensionField, AbstractField};
++use slop_koala_bear::KoalaBear;
++use slop_alloc::CpuBackend;
++use slop_multilinear::{Mle, Padding, PaddedMle};
++use metal_core::stats::{self, Input, Output};
++use super::{cpu_round_evals, LogupRoundOps, LogupRoundPolynomial, PolynomialLayer};
++
++/// The base field the kernels are written for.
++pub type BaseField = KoalaBear;
++/// Kept for the harness crate, which names it.
++pub type F = KoalaBear;
++pub type EF = slop_algebra::extension::BinomialExtensionField<KoalaBear, 4>;
++/// The same type, named for the places that also carry a generic `EF`.
++type EF2 = EF;
++
++const THREADS: u64 = 256;
++
++/// The most threadgroups a round dispatch will use. Beyond this the kernel
++/// strides, which keeps the partials the host adds up from growing with the
++/// chip: an uncapped grid over cells would hand back hundreds of thousands of
++/// them and put the work back on the CPU.
++const MAX_GROUPS: usize = 2048;
++
++/// Entries in a layer below which the round stays on the CPU.
++///
++/// A GKR layer has one polynomial per chip, and a shard proof walks a lot of
++/// small ones: preparing a dispatch costs Metal buffer creation, which is a
++/// call into the kernel, and below this size that costs more than the
++/// arithmetic saves. Measured on a shard-sized layer the GPU is nine times the
++/// CPU; on a layer of a few hundred entries it is far slower, and the crossover
++/// is around here.
++const DEFAULT_MIN_ENTRIES_FOR_GPU: usize = 1 << 14;
++
++/// The threshold in force, overridable with `SP1_METAL_MIN_ENTRIES` — which
++/// tests set to zero so that small shapes still reach the kernels.
++fn min_entries_for_gpu() -> usize {
++    static MIN: OnceLock<usize> = OnceLock::new();
++    *MIN.get_or_init(|| {
++        std::env::var("SP1_METAL_MIN_ENTRIES")
++            .ok()
++            .and_then(|v| v.parse().ok())
++            .unwrap_or(DEFAULT_MIN_ENTRIES_FOR_GPU)
++    })
++}
++
++/// Total entries across a layer's numerators, used to decide whether the round
++/// is worth dispatching.
++fn layer_entries<T: slop_algebra::Field>(mles: &[PaddedMle<T>]) -> usize {
++    mles.iter()
++        .filter_map(|m| m.inner().as_ref().map(|i| i.guts().as_slice().len()))
++        .sum()
++}
++
++/// Whether a layer is worth taking to the GPU at all.
++///
++/// This used to ask whether the chips big enough for their own dispatch
++/// accounted for most of the layer, because everything below the threshold was
++/// summed on the CPU and standing in for most of a layer that way was worse
++/// than leaving the whole layer to upstream. With the small chips batched into
++/// one dispatch of their own that no longer applies: every chip is covered
++/// either way, so the only question is whether the layer as a whole is big
++/// enough to be worth the round trip.
++fn worth_dispatching<T: slop_algebra::Field>(mles: &[PaddedMle<T>]) -> bool {
++    let min = min_entries_for_gpu();
++    let (mut big, mut all) = (0usize, 0usize);
++    for m in mles {
++        let len = m.inner().as_ref().map_or(0, |i| i.guts().as_slice().len());
++        all += len;
++        if len >= min {
++            big += len;
++        }
++    }
++    if all == 0 {
++        return false;
++    }
++    if batch_on_gpu() {
++        return all >= min_layer_entries();
++    }
++    big * 2 >= all
++}
++
++/// Entries in a whole layer below which even a batched dispatch is not worth
++/// it, overridable with `SP1_METAL_MIN_LAYER`.
++///
++/// Much lower than the per-chip threshold, and for a different reason: a chip
++/// below that threshold would need a dispatch to itself, whereas a layer below
++/// this one needs a single dispatch shared by all of it.
++fn min_layer_entries() -> usize {
++    static MIN: OnceLock<usize> = OnceLock::new();
++    *MIN.get_or_init(|| {
++        std::env::var("SP1_METAL_MIN_LAYER")
++            .ok()
++            .and_then(|v| v.parse().ok())
++            .unwrap_or(1 << 6)
++    })
++}
++
++use metal_koalabear_gkr::{context, GkrContext as Context};
++
++/// Metal takes argument data up to this size inline in the command buffer,
++/// which avoids creating a buffer object -- a call into the kernel that, for
++/// the small per-chip slices a GKR layer is full of, costs more than the work.
++const SET_BYTES_LIMIT: usize = 4096;
++
++/// Staging buffers, kept and reused instead of made fresh for every upload.
++///
++/// A brand new `MTLBuffer` has cold pages, so `newBufferWithBytes` faults them
++/// in while it copies and reaches about a fifth of memcpy speed — measured at
++/// 21.7 GB/s against 91.2 GB/s into a buffer that has been written before.
++/// Since the copy is the largest cost on this path, that difference is worth
++/// more than everything the kernels do.
++///
++/// The buffers are per-thread and are only released at the start of the next
++/// operation, never after a wait. Every entry point here awaits its own work
++/// before returning, so at the moment one begins nothing from a previous call
++/// can still be reading them; releasing after a wait instead would be wrong for
++/// [`fix_layer`], which stages many folds before awaiting any of them.
++struct Arena {
++    bufs: Vec<Buffer>,
++    next: usize,
++}
++
++thread_local! {
++    static ARENA: RefCell<Arena> = const { RefCell::new(Arena { bufs: Vec::new(), next: 0 }) };
++}
++
++/// The most staging buffers one thread will hold. A layer stages four arrays
++/// per chip; past this an upload just makes its own buffer, so a pathological
++/// shape costs time rather than unbounded memory.
++const ARENA_SLOTS: usize = 256;
++
++/// Releases this thread's staging buffers for reuse, and with them the record
++/// of what is already on the device. Sound only where no dispatch of ours is
++/// outstanding on this thread.
++///
++/// The two are released together on purpose: a cache entry names a staging
++/// buffer, so recycling buffers without forgetting the entries would hand a
++/// later reader a buffer that had since been overwritten.
++fn arena_reset() {
++    ARENA.with(|a| a.borrow_mut().next = 0);
++    CACHE.with(|c| c.borrow_mut().clear());
++}
++
++/// An MLE that is already on the device.
++///
++/// A sumcheck round reduces the layer and then fixes it, over exactly the same
++/// four MLEs per chip, so uploading each where it is needed copies every one of
++/// them twice — and copying already costs more than all the arithmetic.
++///
++/// Keying on the data pointer is sound because the entry also holds an `Arc` to
++/// the MLE: while the entry lives the allocation cannot be freed, so its
++/// address cannot have been handed to something else. Entries last until the
++/// next reduction begins, which is when the layer they belong to is finished.
++struct Cached {
++    ptr: usize,
++    len: usize,
++    buffer: Buffer,
++    _pin: Arc<dyn std::any::Any + Send + Sync>,
++}
++
++thread_local! {
++    static CACHE: RefCell<Vec<Cached>> = const { RefCell::new(Vec::new()) };
++}
++
++/// Whether every upload gets a fresh buffer of its own, read once.
++///
++/// Off. A diagnostic: it turns off both the lending of host pages and the
++/// staging arena, so an upload shares nothing with any other and nothing
++/// outlives its dispatch. If a corruption survives this, it is not in how the
++/// data reaches the device.
++fn upload_fresh() -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    *ON.get_or_init(|| std::env::var("SP1_METAL_UPLOAD_FRESH").is_ok_and(|v| v == "1"))
++}
++
++/// Whether host pages are lent to the device rather than copied, read once.
++///
++/// On. Setting it to 0 keeps the staging arena but never wraps a caller's own
++/// memory, which separates the two things `upload_fresh` turns off together.
++fn upload_lend() -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    *ON.get_or_init(|| std::env::var("SP1_METAL_UPLOAD_LEND").map(|v| v != "0").unwrap_or(true))
++}
++
++/// Whether an MLE already uploaded this round is reused, read once.
++fn cache_uploads() -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    *ON.get_or_init(|| std::env::var("SP1_METAL_UPLOAD_CACHE").map(|v| v != "0").unwrap_or(true))
++}
++
++/// Uploads an MLE's words, or hands back the buffer this layer already made.
++fn upload_mle<T: slop_algebra::Field>(mle: &Arc<Mle<T>>) -> Buffer {
++    let words = as_words(mle.guts().as_slice());
++    if !cache_uploads() {
++        return upload(words);
++    }
++    let (ptr, len) = (words.as_ptr() as usize, words.len());
++    let hit = CACHE.with(|c| {
++        c.borrow().iter().find(|e| e.ptr == ptr && e.len == len).map(|e| e.buffer.clone())
++    });
++    if let Some(buffer) = hit {
++        stats::record_input(Input::Resident, len * 4, 0);
++        return buffer;
++    }
++    let buffer = upload(words);
++    CACHE.with(|c| {
++        c.borrow_mut().push(Cached { ptr, len, buffer: buffer.clone(), _pin: mle.clone() })
++    });
++    buffer
++}
++
++/// A staging buffer of at least `len` bytes, or `None` if this thread is
++/// already holding as many as it will.
++fn arena_take(len: usize) -> Option<Buffer> {
++    ARENA.with(|a| {
++        let mut a = a.borrow_mut();
++        let i = a.next;
++        if i >= ARENA_SLOTS {
++            return None;
++        }
++        a.next += 1;
++        let big_enough = a.bufs.get(i).is_some_and(|b| b.length() >= len as u64);
++        if !big_enough {
++            let b = context()
++                .device
++                .new_buffer(len.max(1) as u64, MTLResourceOptions::StorageModeShared);
++            if i == a.bufs.len() {
++                a.bufs.push(b);
++            } else {
++                a.bufs[i] = b;
++            }
++        }
++        Some(a.bufs[i].clone())
++    })
++}
++
++/// Binds a small slice inline, or through a buffer if it is too large.
++fn bind_small(enc: &metal::ComputeCommandEncoderRef, index: u64, bytes: &[u8]) -> Option<Buffer> {
++    if bytes.len() <= SET_BYTES_LIMIT && !bytes.is_empty() {
++        enc.set_bytes(index, bytes.len() as u64, bytes.as_ptr().cast());
++        None
++    } else {
++        // Never lent, always copied. These are sub-slices of arrays a layer
++        // binds once per chip -- `eq_row[..2 * n_pairs]` starts at the same
++        // page for every chip in the layer -- so lending them would put
++        // several no-copy buffers over the same pages at once, which Metal
++        // does not allow. They are small by construction: the inline path
++        // above has already taken everything under four kilobytes.
++        let b = upload_copy(bytes);
++        enc.set_buffer(index, Some(&b), 0);
++        Some(b)
++    }
++}
++
++/// A buffer holding its own copy of `bytes`, staged through the arena.
++fn upload_copy(bytes: &[u8]) -> Buffer {
++    upload_inner(&context().device, bytes, false)
++}
++
++/// Hands a slice of field elements to Metal.
++///
++/// Unified memory means the pages are already where the GPU can read them, and
++/// `newBufferWithBytesNoCopy` will take them as they are — but only if the
++/// pointer is page-aligned, which the global allocator does not promise. The
++/// length does not matter; see `sp1_metal_core::nocopy` for why, and for the
++/// measurement that cost this project a great deal before it was made. When
++/// the pointer is aligned this is free; when it is not, it costs a copy, and
++/// `sp1_metal_core::stats::PhaseTotals::residency` reports how often each
++/// happened.
++fn upload(bytes: &[u8]) -> Buffer {
++    let device = &context().device;
++    let aligned = metal_core::nocopy::takeable(bytes.as_ptr());
++    let start = std::time::Instant::now();
++    let buffer = upload_inner(device, bytes, aligned);
++    let elapsed = start.elapsed();
++    STATS.with_borrow(aligned, bytes.len(), elapsed.as_secs_f64());
++    stats::record_input(
++        if aligned { Input::Wrapped } else { Input::Copied },
++        bytes.len(),
++        elapsed.as_nanos() as u64,
++    );
++    buffer
++}
++
++fn upload_inner(device: &Device, bytes: &[u8], aligned: bool) -> Buffer {
++    if upload_fresh() {
++        // Neither lent nor staged: a buffer of its own, with its own copy of
++        // the data. Slow, and the only upload that shares nothing with any
++        // other -- which is what makes it worth having when something is
++        // corrupting memory and the question is whose.
++        return device.new_buffer_with_data(
++            bytes.as_ptr().cast(),
++            bytes.len().max(1) as u64,
++            MTLResourceOptions::StorageModeShared,
++        );
++    }
++    if aligned && upload_lend() && !bytes.is_empty() {
++        // SAFETY: the buffer borrows `bytes` for the lifetime of the dispatch,
++        // which is awaited before this function's caller returns.
++        #[allow(unused_unsafe)]
++        unsafe {
++            device.new_buffer_with_bytes_no_copy(
++                bytes.as_ptr().cast(),
++                bytes.len() as u64,
++                MTLResourceOptions::StorageModeShared,
++                None,
++            )
++        }
++    } else if let Some(buf) = arena_take(bytes.len().max(1)) {
++        // SAFETY: the buffer was made with at least this many bytes, and shared
++        // storage means the pointer is host-writable.
++        unsafe {
++            std::ptr::copy_nonoverlapping(
++                bytes.as_ptr(),
++                buf.contents().cast::<u8>(),
++                bytes.len(),
++            );
++        }
++        buf
++    } else {
++        device.new_buffer_with_data(
++            bytes.as_ptr().cast(),
++            bytes.len().max(1) as u64,
++            MTLResourceOptions::StorageModeShared,
++        )
++    }
++}
++
++#[derive(Clone, Copy, Default)]
++struct StatsInner {
++    uploads: usize,
++    no_copy: usize,
++    upload_s: f64,
++    upload_bytes: u64,
++    dispatches: usize,
++    encode_s: f64,
++    gpu_s: f64,
++    wall_s: f64,
++    cpu_chip_s: f64,
++    threads: usize,
++}
++
++/// What the Metal path did, so a measurement can say where the time went.
++///
++/// The GPU figure is the hardware's own: `GPUStartTime` and `GPUEndTime` on the
++/// command buffer bracket execution only, so the difference between it and the
++/// wall figure is everything around a dispatch — encoding, submission, and
++/// waiting for a queue this thread does not own.
++pub struct UploadStats {
++    inner: Mutex<StatsInner>,
++}
++
++impl UploadStats {
++    fn with_borrow(&self, no_copy: bool, bytes: usize, secs: f64) {
++        let mut s = self.inner.lock().expect("stats poisoned");
++        s.uploads += 1;
++        s.no_copy += usize::from(no_copy);
++        s.upload_bytes += bytes as u64;
++        s.upload_s += secs;
++    }
++
++    fn add_encode(&self, secs: f64) {
++        self.inner.lock().expect("stats poisoned").encode_s += secs;
++    }
++
++    fn add_cpu_chip(&self, secs: f64) {
++        self.inner.lock().expect("stats poisoned").cpu_chip_s += secs;
++    }
++
++    /// Counts this thread once, so thread-seconds can be read against a wall clock.
++    fn see_thread(&self) {
++        thread_local! {
++            static SEEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
++        }
++        SEEN.with(|seen| {
++            if !seen.get() {
++                seen.set(true);
++                self.inner.lock().expect("stats poisoned").threads += 1;
++            }
++        });
++    }
++
++    /// Everything the Metal path spent, as a printable line.
++    #[must_use]
++    pub fn report(&self) -> String {
++        let s = *self.inner.lock().expect("stats poisoned");
++        format!(
++            "dispatches {} on {} threads | gpu {:.3}s | blocked {:.3}s | encode {:.3}s | \
++             upload {:.3}s for {:.2} GB in {} ({} no-copy) | cpu fallback {:.3}s",
++            s.dispatches,
++            s.threads,
++            s.gpu_s,
++            s.wall_s,
++            s.encode_s,
++            s.upload_s,
++            s.upload_bytes as f64 / 1e9,
++            s.uploads,
++            s.no_copy,
++            s.cpu_chip_s,
++        )
++    }
++
++    fn record(&self, wall_s: f64, gpu_s: f64) {
++        let mut s = self.inner.lock().expect("stats poisoned");
++        s.dispatches += 1;
++        s.wall_s += wall_s;
++        // A command buffer that never ran on the GPU reports a zero or
++        // decreasing pair; do not let that subtract from the total.
++        if gpu_s.is_finite() && gpu_s > 0.0 {
++            s.gpu_s += gpu_s;
++        }
++    }
++
++    /// `(uploads, of which no-copy)`.
++    #[must_use]
++    pub fn counts(&self) -> (usize, usize) {
++        let s = *self.inner.lock().expect("stats poisoned");
++        (s.uploads, s.no_copy)
++    }
++
++    /// `(dispatches, GPU seconds, wall seconds)` spent in the Metal path.
++    #[must_use]
++    pub fn timings(&self) -> (usize, f64, f64) {
++        let s = *self.inner.lock().expect("stats poisoned");
++        (s.dispatches, s.gpu_s, s.wall_s)
++    }
++
++    /// Resets the counters.
++    pub fn reset(&self) {
++        *self.inner.lock().expect("stats poisoned") = StatsInner::default();
++    }
++}
++
++/// Accounting for the Metal path, reported by the profiling host.
++pub static STATS: UploadStats = UploadStats { inner: Mutex::new(StatsInner {
++    uploads: 0,
++    no_copy: 0,
++    upload_s: 0.0,
++    upload_bytes: 0,
++    dispatches: 0,
++    encode_s: 0.0,
++    gpu_s: 0.0,
++    wall_s: 0.0,
++    cpu_chip_s: 0.0,
++    threads: 0,
++}) };
++
++/// Records an output the kernel wrote, and whether it landed where it was
++/// wanted or in a staging buffer that still has to be copied back.
++fn record_out(direct: bool, bytes: usize) {
++    stats::record_output(if direct { Output::Direct } else { Output::Staged }, bytes, 0);
++}
++
++/// How many command buffers each dispatch site submitted, and what they cost.
++///
++/// The round trips are what the CPU waits on -- 1.60 ms apiece with four shards
++/// proving against 0.34 with one -- so the question is which sites produce them
++/// and whether any of those sites is a loop that could submit once.
++pub static SITES: [Mutex<(u64, f64, f64)>; 6] = [
++    Mutex::new((0, 0.0, 0.0)),
++    Mutex::new((0, 0.0, 0.0)),
++    Mutex::new((0, 0.0, 0.0)),
++    Mutex::new((0, 0.0, 0.0)),
++    Mutex::new((0, 0.0, 0.0)),
++    Mutex::new((0, 0.0, 0.0)),
++];
++
++/// Circuit generation, split by whether a chip's work reached the device.
++///
++/// Both loops that build the circuit walk a layer one chip at a time, and both
++/// decline the chips too small to be worth a round trip -- which is most of
++/// them. What that costs is not the dispatch count, which is visible, but the
++/// CPU work behind the declines, which is not.
++pub static GEN: [Mutex<(u64, u64, f64)>; 4] = [
++    Mutex::new((0, 0, 0.0)),
++    Mutex::new((0, 0, 0.0)),
++    Mutex::new((0, 0, 0.0)),
++    Mutex::new((0, 0, 0.0)),
++];
++
++/// `[first layer on the GPU, first layer on the CPU, transition on the GPU,
++/// transition on the CPU]`.
++pub const GEN_NAMES: [&str; 4] =
++    ["first layer gpu", "first layer cpu", "transition gpu", "transition cpu"];
++
++/// Records one chip's share of building the circuit.
++pub fn record_gen(slot: usize, cells: usize, nanos: u64) {
++    let mut m = GEN[slot].lock().expect("poisoned");
++    m.0 += 1;
++    m.1 += cells as u64;
++    m.2 += nanos as f64 / 1e9;
++}
++
++/// What building the circuit cost, by chip and by where it ran.
++#[must_use]
++pub fn gen_report() -> String {
++    let mut out = String::from("\ncircuit build         chips          cells   thread_s\n");
++    for (name, m) in GEN_NAMES.iter().zip(GEN.iter()) {
++        let (n, cells, secs) = *m.lock().expect("poisoned");
++        out.push_str(&format!("{name:<18} {n:>10} {cells:>14} {secs:>10.3}\n"));
++    }
++    out
++}
++
++/// The sites, in the order they appear in this file.
++pub const SITE_NAMES: [&str; 6] =
++    ["small-chip batch", "layer fold", "single fold", "layer transition", "first layer", "other"];
++
++/// `(dispatches, GPU seconds, wall seconds)` per site.
++#[must_use]
++pub fn site_report() -> String {
++    let mut out = String::from("\ngkr dispatch site      count      gpu_s     wall_s   ms/call\n");
++    for (name, m) in SITE_NAMES.iter().zip(SITES.iter()) {
++        let (n, gpu, wall) = *m.lock().expect("poisoned");
++        if n > 0 {
++            out.push_str(&format!(
++                "{name:<20} {n:>8} {gpu:>10.3} {wall:>10.3} {:>9.3}\n",
++                (wall - gpu) * 1000.0 / n as f64
++            ));
++        }
++    }
++    out
++}
++
++/// Commits a command buffer, waits for it, and records what the GPU spent
++/// against the site that submitted it.
++fn run_and_record_at(cb: &metal::CommandBufferRef, site: usize) {
++    let ctx = context();
++    let (wall, gpu) = metal_core::queue::submit_stage_or_panic(
++        cb,
++        "logup",
++        ctx.device.name(),
++        &format!("op=gkr site={}", SITE_NAMES[site]),
++    );
++    let mut m = SITES[site].lock().expect("poisoned");
++    m.0 += 1;
++    m.1 += gpu;
++    m.2 += wall;
++    drop(m);
++    STATS.record(wall, gpu);
++}
++
++
++fn as_words<T>(xs: &[T]) -> &[u8] {
++    // SAFETY: KoalaBear is repr(transparent) over u32 and BinomialExtensionField
++    // is repr(C) over [KoalaBear; 4], so either is a plain array of Montgomery
++    // words with no padding.
++    unsafe { std::slice::from_raw_parts(xs.as_ptr().cast::<u8>(), std::mem::size_of_val(xs)) }
++}
++
++/// Whether a padded MLE contributes to this round at all.
++fn chip_inner<T: slop_algebra::Field>(mle: &PaddedMle<T>) -> Option<Arc<Mle<T>>> {
++    mle.inner().as_ref().cloned()
++}
++
++/// One chip's contribution to the round sums, on the CPU.
++///
++/// A layer's chips span orders of magnitude in size, and a dispatch costs the
++/// same whether the chip has a million entries or a hundred. The small ones are
++/// computed here and added to what the kernels return; the sums are additive,
++/// so mixing the two is exact.
++#[allow(clippy::too_many_arguments)]
++fn cpu_chip<N: slop_algebra::Field>(
++    n0: &[N],
++    n1: &[N],
++    d0: &[EF],
++    d1: &[EF],
++    eq_int: &[EF],
++    eq_row: &[EF],
++    width: usize,
++    lambda: EF,
++) -> (EF, EF, EF)
++where
++    EF: slop_algebra::ExtensionField<N>,
++{
++    let rows = n0.len() / width;
++    let n_pairs = (rows.div_ceil(2)).min(eq_row.len() / 2);
++    // Over rayon, as upstream's own reduction is: a serial fallback here would
++    // be slower than the code it stands in for, which is the opposite of the
++    // point.
++    (0..n_pairs)
++        .into_par_iter()
++        .map(|p| {
++        let eq0 = eq_row[2 * p];
++        let eqs = eq0 + eq_row[2 * p + 1];
++        let full = 2 * p + 1 < rows;
++        let (mut s_num0, mut s_den0) = (EF::zero(), EF::zero());
++        let (mut s_numh, mut s_denh) = (EF::zero(), EF::zero());
++        let mut s_eq = EF::zero();
++        let base = 2 * p * width;
++        for j in 0..width {
++            let e = eq_int[j];
++            let (a0, a1) = (n0[base + j], n1[base + j]);
++            let (b0, b1) = (d0[base + j], d1[base + j]);
++            s_num0 += e * (b0 * a1 + b1 * a0);
++            s_den0 += e * (b0 * b1);
++            let (a0s, a1s, b0s, b1s) = if full {
++                let k = base + width + j;
++                (a0 + n0[k], a1 + n1[k], b0 + d0[k], b1 + d1[k])
++            } else {
++                (a0, a1, b0 + EF::one(), b1 + EF::one())
++            };
++            s_numh += e * (b0s * a1s + b1s * a0s);
++            s_denh += e * (b0s * b1s);
++            s_eq += e * eqs;
++        }
++            ((s_num0 * lambda + s_den0) * eq0, (s_numh * lambda + s_denh) * eqs, s_eq)
++        })
++        .reduce(
++            || (EF::zero(), EF::zero(), EF::zero()),
++            |a, b| (a.0 + b.0, a.1 + b.1, a.2 + b.2),
++        )
++}
++
++/// The reduction for one circuit layer, one dispatch per chip.
++#[allow(clippy::too_many_arguments)]
++fn circuit_layer<N: slop_algebra::Field>(
++    pso: &ComputePipelineState,
++    numerators: (&[PaddedMle<N>], &[PaddedMle<N>]),
++    denominators: (&[PaddedMle<EF>], &[PaddedMle<EF>]),
++    eq_interaction: &[EF],
++    eq_row: &[EF],
++    lambda: EF,
++    numerator_words: usize,
++) -> (EF, EF, EF)
++where
++    EF: slop_algebra::ExtensionField<N>,
++{
++    STATS.see_thread();
++    arena_reset();
++    let ctx = context();
++    let queue = ctx.queue();
++    let lambda_words: [u32; 4] = unsafe { std::mem::transmute_copy(&lambda) };
++    let mut interaction_offset = 0usize;
++    let mut totals = (EF::zero(), EF::zero(), EF::zero());
++    // Created on first use, not up front: a command buffer that is never
++    // committed still occupies a slot in the queue, and a queue whose slots are
++    // all held blocks the next request for one. A layer whose chips all fall to
++    // the CPU asks for no dispatches at all.
++    let mut command_buffer: Option<&metal::CommandBufferRef> = None;
++    let mut held: Vec<(Buffer, usize, Vec<Option<Buffer>>)> = Vec::new();
++    let mut small: Vec<SmallChip<N>> = Vec::new();
++    let mut batch: Option<(Buffer, usize, Vec<Option<Buffer>>)> = None;
++    for (((n0, n1), d0), d1) in
++        numerators.0.iter().zip(numerators.1).zip(denominators.0).zip(denominators.1)
++    {
++        // Every chip advances the interaction offset, whether or not it
++        // contributes: upstream increments it outside the `if let Some(inner)`,
++        // so a chip with no rows still consumes its share of eq_interaction.
++        // Skipping the increment misaligns every chip after the first empty one
++        // and eventually indexes past the end.
++        let width = n0.num_polynomials();
++        let offset = interaction_offset;
++        interaction_offset += width;
++        let Some(n0_inner) = chip_inner(n0) else { continue };
++        let n1_inner = chip_inner(n1).expect("paired numerator");
++        let d0_inner = chip_inner(d0).expect("paired denominator");
++        let d1_inner = chip_inner(d1).expect("paired denominator");
++        let len = n0_inner.guts().as_slice().len();
++        if width == 0 || len == 0 {
++            continue;
++        }
++        let rows = len / width;
++        let n_pairs = rows.div_ceil(2);
++        if n_pairs == 0 {
++            continue;
++        }
++        // The CPU zips eq_row with the row pairs and stops at the shorter of
++        // the two, so a kernel must not read past what eq_row has.
++        let n_pairs = n_pairs.min(eq_row.len() / 2);
++        if n_pairs == 0 {
++            continue;
++        }
++        let n_full = (rows / 2).min(n_pairs);
++        if len < min_entries_for_gpu() {
++            // Too small to be worth a dispatch of its own, but a layer's chips
++            // all add into the same three sums, so the whole tail of them can
++            // share one. Collected here and dispatched together below.
++            small.push(SmallChip {
++                n0: n0_inner,
++                n1: n1_inner,
++                d0: d0_inner,
++                d1: d1_inner,
++                width,
++                n_pairs,
++                n_full,
++                eqi_off: offset,
++                len,
++            });
++            continue;
++        }
++        // One thread per (row pair, interaction) cell. The grid is capped and
++        // each thread strides over it, so the host's sum over per-threadgroup
++        // partials stays bounded however wide the chip is.
++        let cells = n_pairs * width;
++        let groups = cells.div_ceil(THREADS as usize).min(MAX_GROUPS);
++        let partials = ctx.take_partials(groups);
++
++        let b_n0 = upload_mle(&n0_inner);
++        let b_n1 = upload_mle(&n1_inner);
++        let b_d0 = upload_mle(&d0_inner);
++        let b_d1 = upload_mle(&d1_inner);
++
++        #[repr(C)]
++        #[derive(Clone, Copy)]
++        struct Params {
++            n_pairs: u32,
++            n_full_pairs: u32,
++            width: u32,
++        }
++        let params =
++            Params { n_pairs: n_pairs as u32, n_full_pairs: n_full as u32, width: width as u32 };
++
++        let encode_start = std::time::Instant::now();
++        let cb = *command_buffer.get_or_insert_with(|| queue.new_command_buffer());
++        let enc = cb.new_compute_command_encoder();
++        enc.set_compute_pipeline_state(pso);
++        for (i, b) in [&b_n0, &b_n1, &b_d0, &b_d1].into_iter().enumerate() {
++            enc.set_buffer(i as u64, Some(b), 0);
++        }
++        let b_eqi = bind_small(
++            enc,
++            4,
++            as_words(&eq_interaction[offset..offset + width]),
++        );
++        let b_eqr = bind_small(enc, 5, as_words(&eq_row[..2 * n_pairs]));
++        enc.set_buffer(6, Some(&partials), 0);
++        enc.set_bytes(7, std::mem::size_of::<Params>() as u64, (&params as *const Params).cast());
++        enc.set_bytes(8, 16, lambda_words.as_ptr().cast());
++        enc.dispatch_thread_groups(
++            MTLSize::new(groups as u64, 1, 1),
++            MTLSize::new(THREADS, 1, 1),
++        );
++        enc.end_encoding();
++        STATS.add_encode(encode_start.elapsed().as_secs_f64());
++        // Keep the buffers alive until the whole layer has run.
++        held.push((partials, groups, vec![Some(b_n0), Some(b_n1), Some(b_d0), Some(b_d1), b_eqi, b_eqr]));
++        let _ = numerator_words;
++    }
++    // The batch of small chips joins the layer's own command buffer, so it
++    // costs no extra submission.
++    if !small.is_empty() {
++        match stage_small_batch(
++            ctx,
++            &small,
++            eq_interaction,
++            eq_row,
++            lambda_words,
++            &mut command_buffer,
++            &queue,
++        ) {
++            Some(entry) => batch = Some(entry),
++            None => {
++                let fallback_start = std::time::Instant::now();
++                for chip in &small {
++                    let c = cpu_chip::<N>(
++                        chip.n0.guts().as_slice(),
++                        chip.n1.guts().as_slice(),
++                        chip.d0.guts().as_slice(),
++                        chip.d1.guts().as_slice(),
++                        &eq_interaction[chip.eqi_off..chip.eqi_off + chip.width],
++                        eq_row,
++                        chip.width,
++                        lambda,
++                    );
++                    totals.0 += c.0;
++                    totals.1 += c.1;
++                    totals.2 += c.2;
++                }
++                STATS.add_cpu_chip(fallback_start.elapsed().as_secs_f64());
++            }
++        }
++    }
++    let Some(cb) = command_buffer else {
++        return totals;
++    };
++    run_and_record_at(cb, 0);
++    if let Some((partials, groups, _)) = batch {
++        let raw = partials.contents().cast::<EF>();
++        let mut sum = (EF::zero(), EF::zero(), EF::zero());
++        for g in 0..groups {
++            // SAFETY: the kernel wrote 3 extension elements per threadgroup.
++            let (a, b, c) = unsafe { (*raw.add(3 * g), *raw.add(3 * g + 1), *raw.add(3 * g + 2)) };
++            sum.0 += a;
++            sum.1 += b;
++            sum.2 += c;
++        }
++        ctx.return_partials(partials);
++        if batch_check() {
++            let mut want = (EF::zero(), EF::zero(), EF::zero());
++            for chip in &small {
++                let c = cpu_chip::<N>(
++                    chip.n0.guts().as_slice(),
++                    chip.n1.guts().as_slice(),
++                    chip.d0.guts().as_slice(),
++                    chip.d1.guts().as_slice(),
++                    &eq_interaction[chip.eqi_off..chip.eqi_off + chip.width],
++                    eq_row,
++                    chip.width,
++                    lambda,
++                );
++                want.0 += c.0;
++                want.1 += c.1;
++                want.2 += c.2;
++            }
++            assert!(
++                want == sum,
++                "the batched round sums for {} small chips differ from the CPU's",
++                small.len(),
++            );
++        }
++        totals.0 += sum.0;
++        totals.1 += sum.1;
++        totals.2 += sum.2;
++    }
++    for (partials, groups, _) in held {
++        let raw = partials.contents().cast::<EF>();
++        for g in 0..groups {
++            // SAFETY: the kernel wrote 3 extension elements per threadgroup.
++            let (a, b, c) = unsafe { (*raw.add(3 * g), *raw.add(3 * g + 1), *raw.add(3 * g + 2)) };
++            totals.0 += a;
++            totals.1 += b;
++            totals.2 += c;
++        }
++        ctx.return_partials(partials);
++    }
++    totals
++}
++
++/// Whether the logup GKR round reduction goes to the GPU, read once.
++///
++/// `SP1_METAL_MIN_ENTRIES` decides *which* layers go; this decides whether any
++/// do, and it accepts `=check`. This phase had no check mode, and it is the
++/// second phase without one to be found computing the wrong thing -- silently,
++/// because a wrong round message does not fail until a shard proof is verified.
++fn round_on() -> bool {
++    true
++}
++
++/// Whether every round is computed both ways and compared.
++///
++/// Slow by construction: it does the work three times and keeps the CPU's
++/// answer. It is an instrument, not a mode to prove in.
++fn round_checking() -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    *ON.get_or_init(|| std::env::var("SP1_METAL_GKR_ROUND").is_ok_and(|v| v == "check"))
++}
++
++/// The shape of a round's layer, for the diagnostics below.
++///
++/// What decides a chip's path through the reduction is its width and its
++/// length against the threshold, so those are what a disagreement has to name.
++fn layer_report<F, K, B>(poly: &LogupRoundPolynomial<F, K, B>) -> String
++where
++    F: slop_algebra::Field,
++    K: slop_algebra::ExtensionField<F>,
++{
++    use std::fmt::Write as _;
++    let min = min_entries_for_gpu();
++    let mut s = String::new();
++    let _ = writeln!(
++        s,
++        "  eq_row {}  eq_interaction {}  min_entries {min}",
++        poly.eq_row.guts().as_slice().len(),
++        poly.eq_interaction.guts().as_slice().len(),
++    );
++    match &poly.layer {
++        PolynomialLayer::InteractionLayer(_) => {
++            let _ = writeln!(s, "  interaction layer");
++        }
++        PolynomialLayer::CircuitLayer(layer) => {
++            let _ = writeln!(s, "  circuit layer, {} chips", layer.numerator_0.len());
++            let mut offset = 0usize;
++            for (i, n0) in layer.numerator_0.iter().enumerate() {
++                let width = n0.num_polynomials();
++                let len = n0.inner().as_ref().map_or(0, |x| x.guts().as_slice().len());
++                let rows = if width == 0 { 0 } else { len / width };
++                let path = if width == 0 || len == 0 {
++                    "skipped"
++                } else if len < min {
++                    "batched"
++                } else {
++                    "dispatched"
++                };
++                let _ = writeln!(
++                    s,
++                    "    chip {i:>3}  width {width:>5}  rows {rows:>9}  len {len:>11}  eqi_off {offset:>5}  {path}",
++                );
++                offset += width;
++            }
++        }
++    }
++    s
++}
++
++/// The logup GKR round reduction, on the GPU.
++#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
++pub struct MetalRoundOps;
++
++/// The kernels are written for KoalaBear and its degree-4 extension, but the
++/// prover is generic over the field, so this implementation has to be too. It
++/// checks at runtime which field it has been handed and defers to the CPU for
++/// anything else — which costs one type comparison per round against a phase
++/// that takes milliseconds.
++impl<F, K> LogupRoundOps<F, K> for MetalRoundOps
++where
++    F: slop_algebra::Field,
++    K: slop_algebra::ExtensionField<F>,
++{
++    fn round_evals(poly: &LogupRoundPolynomial<F, K, Self>) -> (K, K, K) {
++        let _phase = stats::enter(stats::Phase::Gkr);
++        if !round_on() {
++            return cpu_round_evals(poly);
++        }
++        let checking = round_checking();
++        // The CPU round is run before the GPU one as well as after, and the two
++        // are compared to each other. A reduction that only reads its layer
++        // gives the same answer twice; one that writes to memory it was lent
++        // gives a second answer the GPU agrees with, because by then both are
++        // reading the damage -- which is a disagreement no amount of comparing
++        // the two paths against each other would ever show.
++        let before = checking.then(|| cpu_round_evals(poly));
++        let gpu: Option<(K, K, K)> = if is::<K, EF>() {
++            if is::<F, BaseField>() {
++                // SAFETY: the type ids match, so these are the same types.
++                let p: &LogupRoundPolynomial<BaseField, EF, Self> =
++                    unsafe { &*std::ptr::from_ref(poly).cast() };
++                Some(unsafe { std::mem::transmute_copy(&round_evals_base(p)) })
++            } else if is::<F, EF>() {
++                // SAFETY: as above.
++                let p: &LogupRoundPolynomial<EF, EF, Self> =
++                    unsafe { &*std::ptr::from_ref(poly).cast() };
++                Some(unsafe { std::mem::transmute_copy(&round_evals_ext(p)) })
++            } else {
++                None
++            }
++        } else {
++            None
++        };
++        let Some(gpu) = gpu else {
++            return before.unwrap_or_else(|| cpu_round_evals(poly));
++        };
++        if !checking {
++            return gpu;
++        }
++        let after = cpu_round_evals(poly);
++        assert!(
++            before.as_ref() == Some(&after),
++            "the GPU round changed what the CPU round reads\n{}",
++            layer_report(poly),
++        );
++        assert!(
++            gpu == after,
++            "logup GKR round disagrees with the CPU\n{}  gpu {:?}\n  cpu {:?}",
++            layer_report(poly),
++            gpu,
++            after,
++        );
++        after
++    }
++
++    fn fix_numerator(mle: &PaddedMle<F>, alpha: K) -> PaddedMle<K> {
++        let _phase = stats::enter(stats::Phase::Gkr);
++        if is::<K, EF>() {
++            if is::<F, BaseField>() {
++                // SAFETY: the type ids match, so these are the same types.
++                let m: &PaddedMle<BaseField> = unsafe { &*std::ptr::from_ref(mle).cast() };
++                let a: EF = unsafe { std::mem::transmute_copy(&alpha) };
++                let out = fix_base(m, a);
++                return unsafe { std::mem::transmute_copy(&std::mem::ManuallyDrop::new(out)) };
++            }
++            if is::<F, EF>() {
++                // SAFETY: as above.
++                let m: &PaddedMle<EF> = unsafe { &*std::ptr::from_ref(mle).cast() };
++                let a: EF = unsafe { std::mem::transmute_copy(&alpha) };
++                let out = fix_ext(m, a);
++                return unsafe { std::mem::transmute_copy(&std::mem::ManuallyDrop::new(out)) };
++            }
++        }
++        mle.fix_last_variable(alpha)
++    }
++
++    fn fix_layer(
++        numerators: (&[PaddedMle<F>], &[PaddedMle<F>]),
++        denominators: (&[PaddedMle<K>], &[PaddedMle<K>]),
++        alpha: K,
++    ) -> (Vec<PaddedMle<K>>, Vec<PaddedMle<K>>, Vec<PaddedMle<K>>, Vec<PaddedMle<K>>) {
++        let _phase = stats::enter(stats::Phase::Gkr);
++        let handled = is::<K, EF>()
++            && (is::<F, BaseField>() || is::<F, EF>())
++;
++        if !handled {
++            return (
++                numerators.0.iter().map(|m| m.fix_last_variable(alpha)).collect(),
++                denominators.0.iter().map(|m| m.fix_last_variable(alpha)).collect(),
++                numerators.1.iter().map(|m| m.fix_last_variable(alpha)).collect(),
++                denominators.1.iter().map(|m| m.fix_last_variable(alpha)).collect(),
++            );
++        }
++        // SAFETY: the type ids match, so these are the same types.
++        let a: EF = unsafe { std::mem::transmute_copy(&alpha) };
++        pooled(|| {
++        let ctx = context();
++        let queue = ctx.queue();
++        let cb = queue.new_command_buffer();
++        let num_pso = if is::<F, BaseField>() { &ctx.fold_base } else { &ctx.fold_ext };
++        let stage_num = |ms: &[PaddedMle<F>]| -> Vec<Fold> {
++            ms.iter()
++                .map(|m| {
++                    if is::<F, BaseField>() {
++                        let m: &PaddedMle<BaseField> = unsafe { &*std::ptr::from_ref(m).cast() };
++                        stage_fold(cb, num_pso, m, a)
++                    } else {
++                        let m: &PaddedMle<EF> = unsafe { &*std::ptr::from_ref(m).cast() };
++                        stage_fold(cb, num_pso, m, a)
++                    }
++                })
++                .collect()
++        };
++        let stage_den = |ms: &[PaddedMle<K>]| -> Vec<Fold> {
++            ms.iter()
++                .map(|m| {
++                    let m: &PaddedMle<EF> = unsafe { &*std::ptr::from_ref(m).cast() };
++                    stage_fold(cb, &ctx.fold_ext, m, a)
++                })
++                .collect()
++        };
++        let staged = (
++            stage_num(numerators.0),
++            stage_den(denominators.0),
++            stage_num(numerators.1),
++            stage_den(denominators.1),
++        );
++        run_and_record_at(cb, 1);
++        let out = (
++            finish_all(staged.0),
++            finish_all(staged.1),
++            finish_all(staged.2),
++            finish_all(staged.3),
++        );
++        // SAFETY: K is EF, checked above.
++        unsafe { std::mem::transmute_copy(&std::mem::ManuallyDrop::new(out)) }
++        })
++    }
++
++    fn fix_denominator(mle: &PaddedMle<K>, alpha: K) -> PaddedMle<K> {
++        let _phase = stats::enter(stats::Phase::Gkr);
++        if is::<K, EF>() {
++            // SAFETY: the type ids match, so these are the same types.
++            let m: &PaddedMle<EF> = unsafe { &*std::ptr::from_ref(mle).cast() };
++            let a: EF = unsafe { std::mem::transmute_copy(&alpha) };
++            let out = fix_ext(m, a);
++            return unsafe { std::mem::transmute_copy(&std::mem::ManuallyDrop::new(out)) };
++        }
++        mle.fix_last_variable(alpha)
++    }
++}
++
++fn is<A: 'static + ?Sized, B: 'static + ?Sized>() -> bool {
++    std::any::TypeId::of::<A>() == std::any::TypeId::of::<B>()
++}
++
++/// Runs `f` inside an autorelease pool.
++///
++/// Every object Metal hands back is autoreleased, and a Rust program has no
++/// pool of its own: without one they accumulate for the life of the thread. A
++/// benchmark of a few hundred dispatches never notices; a proof makes millions
++/// and is killed for it.
++fn pooled<T>(f: impl FnOnce() -> T) -> T {
++    metal::objc::rc::autoreleasepool(f)
++}
++
++/// Upstream's own reduction, with a note of which reason sent it there.
++///
++/// The two reasons call for different work if either turns out to be
++/// expensive: an interaction layer needs a kernel of its own, while a rejected
++/// circuit layer only needs the gate loosened.
++static CPU_ROUND: [Mutex<(usize, f64)>; 2] =
++    [Mutex::new((0, 0.0)), Mutex::new((0, 0.0))];
++
++fn timed_cpu_round<F, K>(
++    poly: &LogupRoundPolynomial<F, K, MetalRoundOps>,
++    interaction: bool,
++) -> (K, K, K)
++where
++    F: slop_algebra::Field,
++    K: slop_algebra::ExtensionField<F>,
++    MetalRoundOps: LogupRoundOps<F, K>,
++{
++    let start = std::time::Instant::now();
++    let out = cpu_round_evals(poly);
++    let mut c = CPU_ROUND[usize::from(interaction)].lock().expect("stats poisoned");
++    c.0 += 1;
++    c.1 += start.elapsed().as_secs_f64();
++    out
++}
++
++/// `[(rejected layers, seconds), (interaction layers, seconds)]`.
++#[must_use]
++pub fn cpu_round_counts() -> [(usize, f64); 2] {
++    [
++        *CPU_ROUND[0].lock().expect("stats poisoned"),
++        *CPU_ROUND[1].lock().expect("stats poisoned"),
++    ]
++}
++
++fn round_evals_base(poly: &LogupRoundPolynomial<BaseField, EF, MetalRoundOps>) -> (EF, EF, EF) {
++    match &poly.layer {
++        PolynomialLayer::InteractionLayer(_) => timed_cpu_round(poly, true),
++        PolynomialLayer::CircuitLayer(layer) if !worth_dispatching(&layer.numerator_0) => {
++            timed_cpu_round(poly, false)
++        }
++        PolynomialLayer::CircuitLayer(layer) => pooled(|| circuit_layer::<BaseField>(
++            &context().base,
++            (&layer.numerator_0, &layer.numerator_1),
++            (&layer.denominator_0, &layer.denominator_1),
++            poly.eq_interaction.guts().as_slice(),
++            poly.eq_row.guts().as_slice(),
++            poly.lambda,
++            1,
++        )),
++    }
++}
++
++fn round_evals_ext(poly: &LogupRoundPolynomial<EF, EF, MetalRoundOps>) -> (EF, EF, EF) {
++    match &poly.layer {
++        PolynomialLayer::InteractionLayer(_) => timed_cpu_round(poly, true),
++        PolynomialLayer::CircuitLayer(layer) if !worth_dispatching(&layer.numerator_0) => {
++            timed_cpu_round(poly, false)
++        }
++        PolynomialLayer::CircuitLayer(layer) => pooled(|| circuit_layer::<EF>(
++            &context().ext,
++            (&layer.numerator_0, &layer.numerator_1),
++            (&layer.denominator_0, &layer.denominator_1),
++            poly.eq_interaction.guts().as_slice(),
++            poly.eq_row.guts().as_slice(),
++            poly.lambda,
++            4,
++        )),
++    }
++}
++
++fn fix_base(mle: &PaddedMle<BaseField>, alpha: EF) -> PaddedMle<EF> {
++    let (padding, words) = lift_padding(mle);
++    fix_padded(&context().fold_base, mle, alpha, padding, as_words(&words))
++}
++
++fn fix_ext(mle: &PaddedMle<EF>, alpha: EF) -> PaddedMle<EF> {
++    let (padding, words) = lift_padding(mle);
++    fix_padded(&context().fold_ext, mle, alpha, padding, as_words(&words))
++}
++
++#[repr(C)]
++#[derive(Clone, Copy)]
++struct FoldParams {
++    out_rows: u32,
++    rows: u32,
++    width: u32,
++}
++
++/// Fixes a padded MLE's last variable on the GPU.
++///
++/// The result is an ordinary CPU-side `Mle`: unified memory means the kernel
++/// can write straight into the `Vec` that will back it, when that `Vec`'s pages
++/// are aligned for Metal to take them, which for the sizes that matter they
++/// are. The padding is passed as a buffer so the odd-row case needs no special
++/// dispatch.
++fn fix_padded<T: slop_algebra::Field>(
++    pso: &ComputePipelineState,
++    mle: &PaddedMle<T>,
++    alpha: EF,
++    new_padding: Padding<EF, CpuBackend>,
++    padding_words: &[u8],
++) -> PaddedMle<EF>
++where
++    EF: slop_algebra::ExtensionField<T>,
++{
++    arena_reset();
++    let out_vars = mle.num_variables() - 1;
++    let Some(inner) = chip_inner(mle) else {
++        return PaddedMle::dummy(out_vars, new_padding);
++    };
++    let ctx = context();
++    let width = inner.num_polynomials();
++    let rows = inner.guts().sizes()[0];
++    let out_rows = rows.div_ceil(2);
++    let total = out_rows * width;
++    if total == 0 {
++        return mle.fix_last_variable(alpha);
++    }
++
++    pooled(|| {
++    let mut values: Vec<EF> = Vec::with_capacity(total);
++    // SAFETY: the kernel writes every element before anything reads them.
++    unsafe { values.set_len(total) };
++    let out_bytes = total * std::mem::size_of::<EF>();
++    let direct = metal_core::nocopy::takeable(values.as_ptr().cast());
++    record_out(direct, out_bytes);
++    let out_buf = if direct {
++        // SAFETY: borrowed only for the dispatch, which is awaited below.
++        unsafe {
++            ctx.device.new_buffer_with_bytes_no_copy(
++                values.as_ptr().cast(),
++                out_bytes as u64,
++                MTLResourceOptions::StorageModeShared,
++                None,
++            )
++        }
++    } else {
++        ctx.device.new_buffer(out_bytes.max(1) as u64, MTLResourceOptions::StorageModeShared)
++    };
++
++    let in_buf = upload_mle(&inner);
++    let pad_buf = upload(padding_words);
++    let alpha_words: [u32; 4] = unsafe { std::mem::transmute_copy(&alpha) };
++
++    let params =
++        FoldParams { out_rows: out_rows as u32, rows: rows as u32, width: width as u32 };
++
++    let queue = ctx.queue();
++    let cb = queue.new_command_buffer();
++    encode_fold(cb, pso, &in_buf, &pad_buf, &out_buf, params, alpha_words, total);
++    run_and_record_at(cb, 2);
++
++    if !direct {
++        // SAFETY: the kernel wrote `out_bytes` bytes of extension elements.
++        unsafe {
++            std::ptr::copy_nonoverlapping(
++                out_buf.contents().cast::<u8>(),
++                values.as_mut_ptr().cast::<u8>(),
++                out_bytes,
++            );
++        }
++    }
++    let guts = slop_tensor::Tensor::from(values).reshape([out_rows, width]);
++    PaddedMle::padded(Arc::new(Mle::new(guts)), out_vars, new_padding)
++    })
++}
++
++/// The padding a fold produces, and its words for the kernel.
++fn lift_padding<T: slop_algebra::Field>(mle: &PaddedMle<T>) -> (Padding<EF, CpuBackend>, Vec<T>)
++where
++    EF: slop_algebra::ExtensionField<T>,
++{
++    let padding = mle.clone().into_padding_values();
++    let values: Vec<T> = padding.into();
++    let lifted: Vec<EF> = values.iter().copied().map(<EF as AbstractExtensionField<T>>::from_base).collect();
++    (Padding::Generic(Arc::new(lifted.into())), values)
++}
++
++
++/// Encodes one fold into an existing command buffer.
++#[allow(clippy::too_many_arguments)]
++fn encode_fold(
++    cb: &metal::CommandBufferRef,
++    pso: &ComputePipelineState,
++    in_buf: &Buffer,
++    pad_buf: &Buffer,
++    out_buf: &Buffer,
++    params: FoldParams,
++    alpha_words: [u32; 4],
++    total: usize,
++) {
++    let enc = cb.new_compute_command_encoder();
++    enc.set_compute_pipeline_state(pso);
++    enc.set_buffer(0, Some(in_buf), 0);
++    enc.set_buffer(1, Some(pad_buf), 0);
++    enc.set_buffer(2, Some(out_buf), 0);
++    enc.set_bytes(3, std::mem::size_of::<FoldParams>() as u64, (&params as *const FoldParams).cast());
++    enc.set_bytes(4, 16, alpha_words.as_ptr().cast());
++    let threads = total as u64;
++    enc.dispatch_threads(
++        MTLSize::new(threads, 1, 1),
++        MTLSize::new(THREADS.min(threads.max(1)), 1, 1),
++    );
++    enc.end_encoding();
++}
++
++/// A fold whose dispatch has been encoded but not yet awaited.
++struct PendingFold {
++    values: Vec<EF>,
++    out_buf: Buffer,
++    direct: bool,
++    out_rows: usize,
++    width: usize,
++    out_vars: u32,
++    padding: Padding<EF, CpuBackend>,
++    held: Vec<Option<Buffer>>,
++}
++
++impl PendingFold {
++    fn finish(mut self) -> PaddedMle<EF> {
++        if !self.direct {
++            let bytes = self.out_rows * self.width * std::mem::size_of::<EF>();
++            // SAFETY: the kernel wrote that many bytes of extension elements.
++            unsafe {
++                std::ptr::copy_nonoverlapping(
++                    self.out_buf.contents().cast::<u8>(),
++                    self.values.as_mut_ptr().cast::<u8>(),
++                    bytes,
++                );
++            }
++        }
++        drop(self.held);
++        let guts = slop_tensor::Tensor::from(self.values).reshape([self.out_rows, self.width]);
++        PaddedMle::padded(Arc::new(Mle::new(guts)), self.out_vars, self.padding)
++    }
++}
++
++/// Either a fold that needed no GPU work, or one encoded into the batch.
++enum Fold {
++    Done(PaddedMle<EF>),
++    Pending(PendingFold),
++}
++
++/// Encodes one padded MLE's fold into `cb`, or completes it outright when there
++/// is nothing to compute.
++fn stage_fold<T: slop_algebra::Field>(
++    cb: &metal::CommandBufferRef,
++    pso: &ComputePipelineState,
++    mle: &PaddedMle<T>,
++    alpha: EF,
++) -> Fold
++where
++    EF: slop_algebra::ExtensionField<T>,
++{
++    if mle.inner().as_ref().map_or(0, |i| i.guts().as_slice().len()) < min_entries_for_gpu() {
++        return Fold::Done(mle.fix_last_variable(alpha));
++    }
++    let (padding, pad_values) = lift_padding(mle);
++    let out_vars = mle.num_variables() - 1;
++    let Some(inner) = chip_inner(mle) else {
++        return Fold::Done(PaddedMle::dummy(out_vars, padding));
++    };
++    let ctx = context();
++    let width = inner.num_polynomials();
++    let rows = inner.guts().sizes()[0];
++    let out_rows = rows.div_ceil(2);
++    let total = out_rows * width;
++    if total == 0 {
++        return Fold::Done(mle.fix_last_variable(alpha));
++    }
++    let mut values: Vec<EF> = Vec::with_capacity(total);
++    // SAFETY: the kernel writes every element before anything reads them.
++    unsafe { values.set_len(total) };
++    let out_bytes = total * std::mem::size_of::<EF>();
++    let direct = metal_core::nocopy::takeable(values.as_ptr().cast());
++    record_out(direct, out_bytes);
++    let out_buf = if direct {
++        // SAFETY: borrowed until the batch is awaited, which happens before the
++        // values are read.
++        unsafe {
++            ctx.device.new_buffer_with_bytes_no_copy(
++                values.as_ptr().cast(),
++                out_bytes as u64,
++                MTLResourceOptions::StorageModeShared,
++                None,
++            )
++        }
++    } else {
++        ctx.device.new_buffer(out_bytes as u64, MTLResourceOptions::StorageModeShared)
++    };
++    let in_buf = upload_mle(&inner);
++    let alpha_words: [u32; 4] = unsafe { std::mem::transmute_copy(&alpha) };
++    let params =
++        FoldParams { out_rows: out_rows as u32, rows: rows as u32, width: width as u32 };
++    let enc = cb.new_compute_command_encoder();
++    enc.set_compute_pipeline_state(pso);
++    enc.set_buffer(0, Some(&in_buf), 0);
++    let pad_buf = bind_small(enc, 1, as_words(&pad_values));
++    enc.set_buffer(2, Some(&out_buf), 0);
++    enc.set_bytes(3, std::mem::size_of::<FoldParams>() as u64, (&params as *const FoldParams).cast());
++    enc.set_bytes(4, 16, alpha_words.as_ptr().cast());
++    let threads = total as u64;
++    enc.dispatch_threads(
++        MTLSize::new(threads, 1, 1),
++        MTLSize::new(THREADS.min(threads.max(1)), 1, 1),
++    );
++    enc.end_encoding();
++    Fold::Pending(PendingFold {
++        values,
++        out_buf,
++        direct,
++        out_rows,
++        width,
++        out_vars,
++        padding,
++        held: vec![Some(in_buf), pad_buf],
++    })
++}
++
++fn finish_all(folds: Vec<Fold>) -> Vec<PaddedMle<EF>> {
++    folds
++        .into_iter()
++        .map(|f| match f {
++            Fold::Done(m) => m,
++            Fold::Pending(p) => p.finish(),
++        })
++        .collect()
++}
++
++
++/// The size at which a zerocheck column fold is worth a dispatch of its own.
++///
++/// Separate from the GKR round's gate because the two are not the same trade.
++/// A GKR round's fold shares a command buffer with a hundred others; this one
++/// gets a buffer and a round trip to itself, and the driver hands them over one
++/// chip at a time, so what it is priced against is a wait rather than a kernel.
++/// `SP1_METAL_ZEROCHECK_FOLD` overrides it.
++fn zerocheck_fold_min() -> usize {
++    static MIN: OnceLock<usize> = OnceLock::new();
++    *MIN.get_or_init(|| {
++        std::env::var("SP1_METAL_ZEROCHECK_FOLD")
++            .ok()
++            .and_then(|v| v.parse().ok())
++            .unwrap_or_else(min_entries_for_gpu)
++    })
++}
++
++/// Fixes any padded MLE's last variable on the GPU, for callers outside the GKR
++/// round.
++///
++/// Zerocheck folds its column MLEs with exactly this operation and no reference
++/// to the AIR, so the same kernels serve both phases. The reduction is the part
++/// of zerocheck that needs per-chip generated code; the fold does not.
++pub fn fix_padded_mle<T, E>(mle: &PaddedMle<T>, alpha: E) -> PaddedMle<E>
++where
++    T: slop_algebra::Field,
++    E: slop_algebra::ExtensionField<T>,
++{
++    let _phase = stats::enter(stats::Phase::Gkr);
++    if is::<E, EF>()
++        && mle.inner().as_ref().map_or(0, |i| i.guts().as_slice().len()) >= zerocheck_fold_min()
++    {
++        // SAFETY: the type ids match, so these are the same types.
++        let a: EF = unsafe { std::mem::transmute_copy(&alpha) };
++        if is::<T, BaseField>() {
++            let m: &PaddedMle<BaseField> = unsafe { &*std::ptr::from_ref(mle).cast() };
++            let out = fix_base(m, a);
++            return unsafe { std::mem::transmute_copy(&std::mem::ManuallyDrop::new(out)) };
++        }
++        if is::<T, EF>() {
++            let m: &PaddedMle<EF> = unsafe { &*std::ptr::from_ref(mle).cast() };
++            let out = fix_ext(m, a);
++            return unsafe { std::mem::transmute_copy(&std::mem::ManuallyDrop::new(out)) };
++        }
++    }
++    mle.fix_last_variable(alpha)
++}
++
++/// Whether building the next circuit layer goes to the GPU, read once.
++///
++/// Gated separately from the round reduction because it is the one part of this
++/// backend whose worth is not obvious: it does move work off the CPU, but it
++/// also adds uploads, and whether that is a gain depends on how much of the
++/// proof is actually running in parallel at the time.
++fn transition_on_gpu() -> bool {
++    true
++}
++
++#[repr(C)]
++#[derive(Clone, Copy)]
++struct TransitionParams {
++    out_rows: u32,
++    rows: u32,
++    width: u32,
++}
++
++/// An output column and the buffer the kernel writes it through.
++///
++/// Unified memory lets the kernel write straight into the `Vec` that will back
++/// the MLE when its pages are aligned for Metal to take them, which for the
++/// sizes that matter they are.
++struct Out {
++    values: Vec<EF>,
++    buffer: Buffer,
++    direct: bool,
++}
++
++impl Out {
++    fn new(device: &Device, total: usize) -> Self {
++        let mut values: Vec<EF> = Vec::with_capacity(total);
++        // SAFETY: the kernel writes every element before anything reads them.
++        unsafe { values.set_len(total) };
++        let bytes = total * std::mem::size_of::<EF>();
++        let direct = metal_core::nocopy::takeable(values.as_ptr().cast());
++        record_out(direct, bytes);
++        let buffer = if direct {
++            // SAFETY: borrowed only for the dispatch, which is awaited below.
++            unsafe {
++                device.new_buffer_with_bytes_no_copy(
++                    values.as_ptr().cast(),
++                    bytes as u64,
++                    MTLResourceOptions::StorageModeShared,
++                    None,
++                )
++            }
++        } else {
++            device.new_buffer(bytes.max(1) as u64, MTLResourceOptions::StorageModeShared)
++        };
++        Self { values, buffer, direct }
++    }
++
++    fn finish(mut self) -> Vec<EF> {
++        if !self.direct {
++            let bytes = self.values.len() * std::mem::size_of::<EF>();
++            let start = std::time::Instant::now();
++            // SAFETY: the kernel wrote that many bytes of extension elements.
++            unsafe {
++                std::ptr::copy_nonoverlapping(
++                    self.buffer.contents().cast::<u8>(),
++                    self.values.as_mut_ptr().cast::<u8>(),
++                    bytes,
++                );
++            }
++            stats::record_output(Output::Staged, 0, start.elapsed().as_nanos() as u64);
++        }
++        self.values
++    }
++}
++
++/// Builds one chip's next circuit layer.
++///
++/// A layer of the logup circuit adds fractions pairwise, which is one output
++/// cell per thread and no reduction at all — the easiest thing in the phase to
++/// move, and 12% of a proof's thread-seconds sat in it.
++///
++/// Returns `None` when the chip is too small to be worth the round trip, or
++/// when the fields are not the ones the kernels are written for, leaving the
++/// caller to do it the way it always did.
++#[allow(clippy::too_many_arguments)]
++fn stage_transition<K, E>(
++    cb: &metal::CommandBufferRef,
++    n0: &[K],
++    d0: &[E],
++    n1: &[K],
++    d1: &[E],
++    width: usize,
++    rows: usize,
++    out_rows: usize,
++) -> Option<[Out; 4]>
++where
++    K: slop_algebra::Field,
++    E: slop_algebra::Field,
++{
++    if !is::<E, EF>() {
++        return None;
++    }
++    let base = is::<K, BaseField>();
++    if !base && !is::<K, EF>() {
++        return None;
++    }
++    if !transition_on_gpu() {
++        return None;
++    }
++    let total = out_rows * width;
++    if total == 0 || width == 0 || total < min_entries_for_gpu() {
++        return None;
++    }
++    // The kernel reads rows `2q` and `2q + 1` for every output row `q`, so an
++    // output row count that does not match the input's would send it past the
++    // end. Checked rather than assumed, since the caller derives the two
++    // separately.
++    if out_rows != rows.div_ceil(2) {
++        return None;
++    }
++    if n0.len() != rows * width || n1.len() != rows * width {
++        return None;
++    }
++    if d0.len() != rows * width || d1.len() != rows * width {
++        return None;
++    }
++    let ctx = context();
++    let out = pooled(|| {
++        let outs = [
++            Out::new(&ctx.device, total),
++            Out::new(&ctx.device, total),
++            Out::new(&ctx.device, total),
++            Out::new(&ctx.device, total),
++        ];
++        let inputs = [
++            upload(as_words(n0)),
++            upload(as_words(d0)),
++            upload(as_words(n1)),
++            upload(as_words(d1)),
++        ];
++        let params = TransitionParams {
++            out_rows: out_rows as u32,
++            rows: rows as u32,
++            width: width as u32,
++        };
++        let enc = cb.new_compute_command_encoder();
++        enc.set_compute_pipeline_state(if base {
++            &ctx.transition_base
++        } else {
++            &ctx.transition_ext
++        });
++        for (i, b) in inputs.iter().enumerate() {
++            enc.set_buffer(i as u64, Some(b), 0);
++        }
++        for (i, o) in outs.iter().enumerate() {
++            enc.set_buffer(4 + i as u64, Some(&o.buffer), 0);
++        }
++        enc.set_bytes(
++            8,
++            std::mem::size_of::<TransitionParams>() as u64,
++            (&params as *const TransitionParams).cast(),
++        );
++        enc.dispatch_threads(
++            MTLSize::new(total as u64, 1, 1),
++            MTLSize::new(THREADS.min(total as u64), 1, 1),
++        );
++        enc.end_encoding();
++        outs
++    });
++    Some(out)
++}
++
++/// Builds a whole layer's chips, in one command buffer.
++///
++/// The driver walks a layer one chip at a time, and each chip used to get a
++/// buffer and a round trip to itself: 201 of them for 0.11 seconds of GPU work,
++/// blocking 4.08 ms apiece. The work is the same either way; what the round
++/// trips cost is re-entering a queue that three other proving threads are also
++/// using, and a layer only has to do that once.
++///
++/// `chips` is `(n0, d0, n1, d1, width, rows, out_rows)` per chip. The result has
++/// one entry per chip, `None` where the chip was not one the kernels serve.
++///
++/// The arena is reset once here rather than per chip, since the whole layer's
++/// staging has to stay valid until the single wait below.
++#[allow(clippy::type_complexity)]
++pub fn transition_layer<K, E>(
++    chips: &[(&[K], &[E], &[K], &[E], usize, usize, usize)],
++) -> Vec<Option<(Vec<E>, Vec<E>, Vec<E>, Vec<E>)>>
++where
++    K: slop_algebra::Field,
++    E: slop_algebra::Field,
++{
++    let _phase = stats::enter(stats::Phase::Gkr);
++    if chips.is_empty() {
++        return Vec::new();
++    }
++    if !is::<E, EF>() || !(is::<K, BaseField>() || is::<K, EF>()) || !transition_on_gpu() {
++        return vec![None; chips.len()];
++    }
++    arena_reset();
++    // Every Metal object here is autoreleased, and a prover thread has no pool
++    // of its own. Without this the command buffers accumulate until the queue
++    // runs out of slots, and the next `commandBuffer` blocks forever -- which
++    // is what a sampled hang showed, parked in `_MTLCommandBuffer init`.
++    pooled(|| {
++    let ctx = context();
++    let queue = ctx.queue();
++    let cb = queue.new_command_buffer();
++    let staged: Vec<Option<[Out; 4]>> = chips
++        .iter()
++        .map(|&(n0, d0, n1, d1, width, rows, out_rows)| {
++            stage_transition(cb, n0, d0, n1, d1, width, rows, out_rows)
++        })
++        .collect();
++    if staged.iter().all(Option::is_none) {
++        return vec![None; chips.len()];
++    }
++    run_and_record_at(cb, 3);
++    staged
++        .into_iter()
++        .map(|outs| {
++            outs.map(|[a, b, c, d]| {
++                let out = (a.finish(), b.finish(), c.finish(), d.finish());
++                // SAFETY: E is EF, checked above.
++                unsafe { std::mem::transmute_copy(&std::mem::ManuallyDrop::new(out)) }
++            })
++        })
++        .collect()
++    })
++}
++
++/// The tables the first-layer kernel walks, flattened out of a chip's
++/// interactions.
++///
++/// Every affine form the chip evaluates -- each interaction's values and its
++/// multiplicity -- becomes one entry in `val_const` and `term_off`, and its
++/// terms become entries in `term_col` and `term_w`. Nothing here depends on the
++/// trace, only on the chip, so it is rebuilt per shard at a cost proportional
++/// to the number of terms rather than to the height.
++struct FirstLayerTables {
++    val_off: Vec<u32>,
++    mult_val: Vec<u32>,
++    term_off: Vec<u32>,
++    val_const: Vec<u32>,
++    term_col: Vec<u32>,
++    term_w: Vec<u32>,
++    arg_index: Vec<u32>,
++    is_send: Vec<u32>,
++}
++
++/// The Montgomery word behind a field element the kernels read.
++fn monty_word<F: slop_algebra::Field>(x: F) -> u32 {
++    // SAFETY: this is only called for KoalaBear, which is repr(transparent)
++    // over its Montgomery word; the caller checks the type first.
++    unsafe { *std::ptr::from_ref(&x).cast::<u32>() }
++}
++
++impl FirstLayerTables {
++    fn build<F: slop_algebra::Field>(interactions: &[(&crate::Interaction<F>, bool)]) -> Self {
++        let mut t = FirstLayerTables {
++            val_off: Vec::with_capacity(interactions.len() + 1),
++            mult_val: Vec::with_capacity(interactions.len()),
++            term_off: vec![0],
++            val_const: Vec::new(),
++            term_col: Vec::new(),
++            term_w: Vec::new(),
++            arg_index: Vec::with_capacity(interactions.len()),
++            is_send: Vec::with_capacity(interactions.len()),
++        };
++        let push_value = |t: &mut FirstLayerTables, col: &slop_air::VirtualPairCol<F>| {
++            t.val_const.push(monty_word(col.constant));
++            for (pair, weight) in &col.column_weights {
++                let encoded = match pair {
++                    slop_air::PairCol::Preprocessed(i) => (*i as u32) | 0x8000_0000,
++                    slop_air::PairCol::Main(i) => *i as u32,
++                };
++                t.term_col.push(encoded);
++                t.term_w.push(monty_word(*weight));
++            }
++            t.term_off.push(t.term_col.len() as u32);
++        };
++        for (interaction, is_send) in interactions {
++            t.val_off.push(t.val_const.len() as u32);
++            for value in &interaction.values {
++                push_value(&mut t, value);
++            }
++            // The multiplicity is one more affine form; it is appended after
++            // the values so that `val_off` still bounds the values alone.
++            t.mult_val.push(t.val_const.len() as u32);
++            push_value(&mut t, &interaction.multiplicity);
++            t.arg_index
++                .push(monty_word(F::from_canonical_usize(interaction.argument_index())));
++            t.is_send.push(u32::from(*is_send));
++        }
++        // A sentinel, so that the arrays are never read with an index the
++        // kernel cannot bound. The values of interaction `i` run from
++        // `val_off[i]` to `mult_val[i]`, which is where its multiplicity sits.
++        t.val_off.push(t.val_const.len() as u32);
++        t
++    }
++}
++
++/// Whether the first layer is built on the GPU, overridable with
++/// `SP1_METAL_FIRST_LAYER`.
++fn first_layer_on_gpu() -> bool {
++    true
++}
++
++/// Whether to build the first layer both ways and compare, with
++/// `SP1_METAL_FIRST_LAYER=check`.
++///
++/// A synthetic parity test would have to invent chips; this checks the kernel
++/// against upstream's own loop on every chip of a real proof, which is a far
++/// larger set of shapes than anything worth writing by hand. It roughly doubles
++/// the cost of the phase, so it is a check to run, not a mode to prove in.
++#[must_use]
++pub fn first_layer_check() -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    *ON.get_or_init(|| std::env::var("SP1_METAL_FIRST_LAYER").is_ok_and(|v| v == "check"))
++}
++
++/// Fills one chip's numerator and denominator evaluations for the first GKR
++/// layer.
++///
++/// Returns `false` when the chip is too small to be worth a dispatch, or the
++/// fields are not the ones the kernels are written for, leaving the caller to
++/// fill them the way it always did. On `true` both slices are fully written.
++#[allow(clippy::too_many_arguments)]
++pub(crate) fn first_layer_chip<F, EF>(
++    interactions: &[(&crate::Interaction<F>, bool)],
++    main: &[F],
++    main_width: usize,
++    prep: &[F],
++    prep_width: usize,
++    rows: usize,
++    alpha: EF,
++    betas: &[EF],
++    numer_out: &mut [F],
++    denom_out: &mut [EF],
++) -> bool
++where
++    F: slop_algebra::Field,
++    EF: slop_algebra::Field,
++{
++    if (!first_layer_on_gpu() && !first_layer_check())
++        || !is::<F, BaseField>()
++        || !is::<EF, EF2>()
++    {
++        return false;
++    }
++    let n = interactions.len();
++    let total = rows * n;
++    if n == 0 || rows == 0 || total < min_entries_for_gpu() {
++        return false;
++    }
++    debug_assert_eq!(numer_out.len(), total);
++    debug_assert_eq!(denom_out.len(), total);
++    // The kernel indexes `betas` by an interaction's position, so a chip with
++    // more values than the seed provides would read past the end.
++    let widest = interactions.iter().map(|(i, _)| i.values.len()).max().unwrap_or(0);
++    if betas.len() < widest + 1 {
++        return false;
++    }
++    // The kernel indexes both traces by row, so refuse anything it could read
++    // past rather than trusting the caller's widths.
++    if main.len() < rows * main_width || prep.len() < rows * prep_width {
++        return false;
++    }
++    let _phase = stats::enter(stats::Phase::Gkr);
++    let tables = FirstLayerTables::build(interactions);
++
++    let ctx = context();
++    let queue = ctx.queue();
++    metal::objc::rc::autoreleasepool(|| {
++        // SAFETY: every buffer below borrows a slice that outlives the single
++        // dispatch, which is awaited before this returns.
++        let up = |bytes: &[u8]| unsafe { metal_core::nocopy::read_only(&ctx.device, bytes) };
++        let b_main = up(as_words(main));
++        // An absent preprocessed table still has to be bound, and an empty
++        // slice has no address worth taking, so bind a word of nothing. No
++        // term names a preprocessed column in that case, so it is never read.
++        let nothing = [0u32; 4];
++        let b_prep = up(if prep.is_empty() { as_words(&nothing) } else { as_words(prep) });
++        let b_betas = up(as_words(betas));
++        let b_val_off = up(as_words(&tables.val_off));
++        let b_mult_val = up(as_words(&tables.mult_val));
++        let b_term_off = up(as_words(&tables.term_off));
++        let b_val_const = up(as_words(&tables.val_const));
++        let b_term_col = up(as_words(&tables.term_col));
++        let b_term_w = up(as_words(&tables.term_w));
++        let b_arg = up(as_words(&tables.arg_index));
++        let b_send = up(as_words(&tables.is_send));
++
++        let numer_bytes = std::mem::size_of_val(numer_out);
++        let denom_bytes = std::mem::size_of_val(denom_out);
++        // SAFETY: as above, and nothing reads the outputs until the wait below.
++        let (b_numer, numer_direct) = unsafe {
++            metal_core::nocopy::write_into(
++                &ctx.device,
++                std::slice::from_raw_parts_mut(numer_out.as_mut_ptr().cast::<u8>(), numer_bytes),
++            )
++        };
++        let (b_denom, denom_direct) = unsafe {
++            metal_core::nocopy::write_into(
++                &ctx.device,
++                std::slice::from_raw_parts_mut(denom_out.as_mut_ptr().cast::<u8>(), denom_bytes),
++            )
++        };
++
++        #[repr(C)]
++        struct Params {
++            rows: u32,
++            num_interactions: u32,
++            main_width: u32,
++            prep_width: u32,
++        }
++        let params = Params {
++            rows: rows as u32,
++            num_interactions: n as u32,
++            main_width: main_width as u32,
++            prep_width: prep_width as u32,
++        };
++        let alpha_words: [u32; 4] = unsafe { std::mem::transmute_copy(&alpha) };
++
++        let cb = queue.new_command_buffer();
++        let enc = cb.new_compute_command_encoder();
++        enc.set_compute_pipeline_state(&ctx.first_layer);
++        for (i, b) in [
++            &b_main, &b_prep, &b_betas, &b_val_off, &b_mult_val, &b_term_off, &b_val_const,
++            &b_term_col, &b_term_w, &b_arg, &b_send, &b_numer,
++        ]
++        .into_iter()
++        .enumerate()
++        {
++            enc.set_buffer(i as u64, Some(b), 0);
++        }
++        enc.set_buffer(12, Some(&b_denom), 0);
++        enc.set_bytes(13, std::mem::size_of::<Params>() as u64, (&params as *const Params).cast());
++        enc.set_bytes(14, 16, alpha_words.as_ptr().cast());
++        let groups = (total as u64).div_ceil(THREADS).min(MAX_GROUPS as u64).max(1);
++        enc.dispatch_thread_groups(MTLSize::new(groups, 1, 1), MTLSize::new(THREADS, 1, 1));
++        enc.end_encoding();
++        run_and_record_at(cb, 4);
++
++        for (direct, buffer, ptr, bytes) in [
++            (numer_direct, &b_numer, numer_out.as_mut_ptr().cast::<u8>(), numer_bytes),
++            (denom_direct, &b_denom, denom_out.as_mut_ptr().cast::<u8>(), denom_bytes),
++        ] {
++            if direct {
++                continue;
++            }
++            let start = std::time::Instant::now();
++            // SAFETY: the kernel wrote exactly this many bytes.
++            unsafe {
++                std::ptr::copy_nonoverlapping(buffer.contents().cast::<u8>(), ptr, bytes);
++            }
++            stats::record_output(Output::Staged, bytes, start.elapsed().as_nanos() as u64);
++        }
++    });
++    true
++}
++
++/// A chip of a layer too small to be worth its own dispatch.
++struct SmallChip<N> {
++    n0: Arc<Mle<N>>,
++    n1: Arc<Mle<N>>,
++    d0: Arc<Mle<EF>>,
++    d1: Arc<Mle<EF>>,
++    width: usize,
++    n_pairs: usize,
++    n_full: usize,
++    eqi_off: usize,
++    len: usize,
++}
++
++/// What the batched kernel needs to know about one chip in the batch.
++#[repr(C)]
++#[derive(Clone, Copy)]
++struct ChipDesc {
++    cells_before: u32,
++    data_off: u32,
++    eqi_off: u32,
++    width: u32,
++    n_pairs: u32,
++    n_full: u32,
++}
++
++/// Whether to sum the batched chips both ways and compare, with
++/// `SP1_METAL_BATCH=check`.
++///
++/// The batch kernel resolves a cell to its chip by binary search over an offset
++/// table, which is the kind of arithmetic that is either exactly right or
++/// wildly wrong, and a proof that still verifies is a coarse way to find out.
++fn batch_check() -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    *ON.get_or_init(|| std::env::var("SP1_METAL_BATCH").is_ok_and(|v| v == "check"))
++}
++
++/// Whether small chips are batched at all, overridable with `SP1_METAL_BATCH`.
++fn batch_on_gpu() -> bool {
++    true
++}
++
++/// Copies a layer's small chips side by side and encodes one dispatch over all
++/// of them, returning the partials to sum once the layer has run.
++///
++/// This is the one place the backend copies deliberately. Every other upload
++/// borrows the caller's pages, but these arrays have to be adjacent for a
++/// single kernel to walk them, and a chip below the dispatch threshold is at
++/// most a few hundred kilobytes. The alternative -- a dispatch each -- was
++/// measured and is a wash, which is what makes the copy worth paying.
++///
++/// Returns `None` when the batch is too small to be worth it or the fields are
++/// not the ones the kernels are written for, leaving the caller to sum the
++/// chips on the CPU.
++fn stage_small_batch<'a, N: slop_algebra::Field>(
++    ctx: &'static Context,
++    small: &[SmallChip<N>],
++    eq_interaction: &[EF],
++    eq_row: &[EF],
++    lambda_words: [u32; 4],
++    command_buffer: &mut Option<&'a metal::CommandBufferRef>,
++    queue: &'a CommandQueue,
++) -> Option<(Buffer, usize, Vec<Option<Buffer>>)>
++where
++    EF: slop_algebra::ExtensionField<N>,
++{
++    let base = if is::<N, BaseField>() {
++        true
++    } else if is::<N, EF>() {
++        false
++    } else {
++        return None;
++    };
++    if !batch_on_gpu() && !batch_check() {
++        return None;
++    }
++    let total_cells: usize = small.iter().map(|c| c.n_pairs * c.width).sum();
++    if small.len() < 2 || total_cells * 2 < min_layer_entries() {
++        return None;
++    }
++    let total_len: usize = small.iter().map(|c| c.len).sum();
++    let num_size = if base { 4 } else { 16 };
++
++    let b_n0 = arena_take(total_len * num_size)?;
++    let b_n1 = arena_take(total_len * num_size)?;
++    let b_d0 = arena_take(total_len * 16)?;
++    let b_d1 = arena_take(total_len * 16)?;
++
++    let mut descs = Vec::with_capacity(small.len());
++    let (mut cells, mut off) = (0usize, 0usize);
++    for chip in small {
++        descs.push(ChipDesc {
++            cells_before: cells as u32,
++            data_off: off as u32,
++            eqi_off: chip.eqi_off as u32,
++            width: chip.width as u32,
++            n_pairs: chip.n_pairs as u32,
++            n_full: chip.n_full as u32,
++        });
++        for (buffer, bytes, elem) in [
++            (&b_n0, as_words(chip.n0.guts().as_slice()), num_size),
++            (&b_n1, as_words(chip.n1.guts().as_slice()), num_size),
++            (&b_d0, as_words(chip.d0.guts().as_slice()), 16),
++            (&b_d1, as_words(chip.d1.guts().as_slice()), 16),
++        ] {
++            debug_assert_eq!(bytes.len(), chip.len * elem);
++            // SAFETY: the staging buffer was made with room for every chip's
++            // elements, and shared storage is host-writable.
++            unsafe {
++                std::ptr::copy_nonoverlapping(
++                    bytes.as_ptr(),
++                    buffer.contents().cast::<u8>().add(off * elem),
++                    bytes.len(),
++                );
++            }
++        }
++        stats::record_input(Input::Copied, chip.len * (2 * num_size + 32), 0);
++        cells += chip.n_pairs * chip.width;
++        off += chip.len;
++    }
++
++    // The descriptors are staged rather than borrowed: this function returns
++    // before the layer's command buffer runs, so a buffer over `descs` would be
++    // reading a local that no longer exists. The two eq arrays are the
++    // caller's and outlive the dispatch, so those can be taken where they lie.
++    let desc_bytes = as_words(&descs);
++    let b_desc = arena_take(desc_bytes.len())?;
++    // SAFETY: the staging buffer was made with at least this many bytes, and
++    // shared storage is host-writable.
++    unsafe {
++        std::ptr::copy_nonoverlapping(
++            desc_bytes.as_ptr(),
++            b_desc.contents().cast::<u8>(),
++            desc_bytes.len(),
++        );
++    }
++    stats::record_input(Input::Copied, desc_bytes.len(), 0);
++    let b_eqi = upload(as_words(eq_interaction));
++    let b_eqr = upload(as_words(eq_row));
++
++    #[repr(C)]
++    struct BatchParams {
++        n_chips: u32,
++        total_cells: u32,
++    }
++    let params = BatchParams { n_chips: small.len() as u32, total_cells: total_cells as u32 };
++    let groups = total_cells.div_ceil(THREADS as usize).min(MAX_GROUPS);
++    let partials = ctx.take_partials(groups);
++
++    let pso = if base { &ctx.batch_base } else { &ctx.batch_ext };
++    let cb = *command_buffer.get_or_insert_with(|| queue.new_command_buffer());
++    let enc = cb.new_compute_command_encoder();
++    enc.set_compute_pipeline_state(pso);
++    for (i, b) in [&b_n0, &b_n1, &b_d0, &b_d1, &b_eqi, &b_eqr].into_iter().enumerate() {
++        enc.set_buffer(i as u64, Some(b), 0);
++    }
++    enc.set_buffer(6, Some(&partials), 0);
++    enc.set_bytes(7, std::mem::size_of::<BatchParams>() as u64, (&params as *const BatchParams).cast());
++    enc.set_bytes(8, 16, lambda_words.as_ptr().cast());
++    enc.set_buffer(9, Some(&b_desc), 0);
++    enc.dispatch_thread_groups(
++        MTLSize::new(groups as u64, 1, 1),
++        MTLSize::new(THREADS, 1, 1),
++    );
++    enc.end_encoding();
++    Some((partials, groups, vec![Some(b_n0), Some(b_n1), Some(b_d0), Some(b_d1), Some(b_desc), Some(b_eqi), Some(b_eqr)]))
++}
+diff --git a/src/logup_gkr/mod.rs b/src/logup_gkr/mod.rs
+--- a/src/logup_gkr/mod.rs
++++ b/src/logup_gkr/mod.rs
+@@ -1,5 +1,8 @@
++// Origin: hashberg-io/sp1-metal v1.0.0 (ff254ad2eaa0e5af113c4432fee69a86a5034ba5),
++// crates/vendor/sp1-hypercube/src/logup_gkr/mod.rs (MIT OR Apache-2.0).
+ mod cpu;
+ mod execution;
++pub mod metal;
+ mod logup_poly;
+ mod proof;
+ mod prover;
+diff --git a/src/logup_gkr/prover.rs b/src/logup_gkr/prover.rs
+--- a/src/logup_gkr/prover.rs
++++ b/src/logup_gkr/prover.rs
+@@ -1,3 +1,5 @@
++// Origin: hashberg-io/sp1-metal v1.0.0 (ff254ad2eaa0e5af113c4432fee69a86a5034ba5),
++// crates/vendor/sp1-hypercube/src/logup_gkr/prover.rs (MIT OR Apache-2.0).
+ use std::collections::{BTreeMap, BTreeSet};
+ 
+ use slop_algebra::AbstractField;
+@@ -15,17 +17,24 @@ use crate::{
+ use super::{LogUpEvaluations, LogUpGkrOutput, LogupGkrProof, LogupGkrRoundProof};
+ 
+ /// TODO
+-pub struct GkrProverImpl<GC: IopCtx, SC: ShardContext<GC>> {
++pub struct GkrProverImpl<GC: IopCtx, SC: ShardContext<GC>, B = crate::DefaultRoundOps> {
+     /// TODO
+     trace_generator: LogupGkrCpuTraceGenerator<GC::F, GC::EF, SC::Air>,
++    /// Where each round's reduction runs.
++    ops: std::marker::PhantomData<B>,
+ }
+ 
+ /// TODO
+-impl<GC: IopCtx, SC: ShardContext<GC>> GkrProverImpl<GC, SC> {
++impl<
++        GC: IopCtx,
++        SC: ShardContext<GC>,
++        B: crate::LogupRoundOps<GC::F, GC::EF> + crate::LogupRoundOps<GC::EF, GC::EF>,
++    > GkrProverImpl<GC, SC, B>
++{
+     /// TODO
+     #[must_use]
+     pub fn new(trace_generator: LogupGkrCpuTraceGenerator<GC::F, GC::EF, SC::Air>) -> Self {
+-        Self { trace_generator }
++        Self { trace_generator, ops: std::marker::PhantomData }
+     }
+ 
+     /// TODO
+@@ -44,7 +53,7 @@ impl<GC: IopCtx, SC: ShardContext<GC>> GkrProverImpl<GC, SC> {
+         let mut eval_point = eval_point;
+         while let Some(layer) = circuit.next_layer() {
+             let round_proof =
+-                prove_gkr_round(layer, &eval_point, numerator_eval, denominator_eval, challenger);
++                prove_gkr_round::<_, _, _, B>(layer, &eval_point, numerator_eval, denominator_eval, challenger);
+             // Observe the prover message.
+             challenger.observe_ext_element(round_proof.numerator_0);
+             challenger.observe_ext_element(round_proof.numerator_1);
+diff --git a/var/folders/kz/9jp0zd8x45s4mtzdzf3ccnc80000gn/T/tmpkvtonuil/sp1-hypercube-6.4.0/src/prover/metal_tcs.rs b/src/prover/metal_tcs.rs
 new file mode 100644
 --- /dev/null
 +++ b/src/prover/metal_tcs.rs
@@ -270,3 +3330,39 @@ diff --git a/src/prover/mod.rs b/src/prover/mod.rs
  
  #[allow(clippy::disallowed_types)]
  /// The CPU prover components for a jagged PCS prover in SP1.
+diff --git a/src/prover/zerocheck/fix_last_variable.rs b/src/prover/zerocheck/fix_last_variable.rs
+--- a/src/prover/zerocheck/fix_last_variable.rs
++++ b/src/prover/zerocheck/fix_last_variable.rs
+@@ -1,9 +1,21 @@
++// Origin: hashberg-io/sp1-metal v1.0.0 (ff254ad2eaa0e5af113c4432fee69a86a5034ba5),
++// crates/vendor/sp1-hypercube/src/prover/zerocheck/fix_last_variable.rs (MIT OR Apache-2.0).
+ use std::ops::{Add, Mul};
+ 
+ use slop_algebra::{ExtensionField, Field};
+ 
+ use super::ZeroCheckPoly;
+ 
++/// Where a zerocheck column fold runs. See the note on the non-Metal definition.
++#[inline]
++fn fix_columns<K, EF>(mle: &slop_multilinear::PaddedMle<K>, alpha: EF) -> slop_multilinear::PaddedMle<EF>
++where
++    K: Field,
++    EF: ExtensionField<K>,
++{
++    crate::metal::fix_padded_mle(mle, alpha)
++}
++
+ /// This function will set the last variable to `alpha`.
+ pub fn zerocheck_fix_last_variable<
+     K: Field,
+@@ -15,8 +27,8 @@ pub fn zerocheck_fix_last_variable<
+     alpha: EF,
+ ) -> ZeroCheckPoly<EF, F, EF, A> {
+     let preprocessed_columns =
+-        poly.preprocessed_columns.as_ref().map(|mle| mle.fix_last_variable(alpha));
+-    let main_columns = poly.main_columns.fix_last_variable(alpha);
++        poly.preprocessed_columns.as_ref().map(|mle| fix_columns(mle, alpha));
++    let main_columns = fix_columns(&poly.main_columns, alpha);
+ 
+     if poly.main_columns.num_real_entries() == 0 {
+         // If the chip is pure padding, it's contribution to sumcheck is just zero, we don't need

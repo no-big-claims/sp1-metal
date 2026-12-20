@@ -1,0 +1,79 @@
+diff --git a/Cargo.toml b/Cargo.toml
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -45,6 +45,9 @@ version = "0.14.0"
+ [dependencies.rand]
+ version = "0.8.5"
+ 
++[dependencies.rayon]
++version = "1.10.0"
++
+ [dependencies.serde]
+ version = "1.0.204"
+ features = [
+diff --git a/src/fri.rs b/src/fri.rs
+--- a/src/fri.rs
++++ b/src/fri.rs
+@@ -1,6 +1,9 @@
++// Origin: hashberg-io/sp1-metal v1.0.0 (ff254ad2eaa0e5af113c4432fee69a86a5034ba5),
++// crates/vendor/slop-basefold-prover/src/fri.rs (MIT OR Apache-2.0).
+ use std::{marker::PhantomData, sync::Arc};
+ 
+ use itertools::Itertools;
++use rayon::prelude::*;
+ 
+ use serde::{Deserialize, Serialize};
+ use slop_algebra::{AbstractExtensionField, AbstractField, ExtensionField, Field, TwoAdicField};
+@@ -45,21 +48,37 @@ impl<GC: IopCtx<F: TwoAdicField>, P: TensorCsProver<GC, CpuBackend>> FriCpuProve
+ 
+         let mut batching_coefficients_iter = batching_coefficients.as_slice().iter();
+ 
+-        // Compute the random linear combination of the MLEs of the columns of the matrices
+-        let mut batch_mle = Mle::from(vec![GC::EF::zero(); 1 << num_variables]);
+-        for mle in mles.iter() {
+-            let mle: &Mle<_, _> = mle.as_ref().borrow();
+-            let batch_size = mle.num_polynomials();
+-            let coeffs = batching_coefficients_iter.by_ref().take(batch_size).collect::<Vec<_>>();
+-            // Batch the mles as an inner product.
+-            batch_mle.guts_mut().as_mut_slice().iter_mut().zip_eq(mle.hypercube_iter()).for_each(
+-                |(batch, row)| {
+-                    let batch_row =
+-                        coeffs.iter().zip_eq(row).map(|(a, b)| **a * *b).sum::<GC::EF>();
+-                    *batch += batch_row;
+-                },
+-            );
+-        }
++        // Compute the random linear combination of the MLEs of the columns of the matrices.
++        //
++        // One pass over the batch, rather than one per polynomial batch, and in
++        // parallel: this is the largest single piece of the dense evaluation
++        // proof and it ran on one thread. Every row is independent -- the
++        // accumulator is indexed by row and nothing crosses rows -- so the only
++        // reason it was sequential is that it was written as a fold.
++        let rows = 1usize << num_variables;
++        let parts = mles
++            .iter()
++            .map(|mle| {
++                let mle: &Mle<_, _> = mle.as_ref().borrow();
++                let batch_size = mle.num_polynomials();
++                let coeffs =
++                    batching_coefficients_iter.by_ref().take(batch_size).collect::<Vec<_>>();
++                let guts = mle.guts().as_slice();
++                assert_eq!(guts.len(), rows * batch_size, "mle heights differ across the batch");
++                (guts, coeffs)
++            })
++            .collect::<Vec<_>>();
++        let mut batch_mle = Mle::from(vec![GC::EF::zero(); rows]);
++        batch_mle.guts_mut().as_mut_slice().par_iter_mut().enumerate().for_each(|(i, batch)| {
++            let mut acc = GC::EF::zero();
++            for (guts, coeffs) in &parts {
++                let width = coeffs.len();
++                let row = &guts[i * width..(i + 1) * width];
++                acc += coeffs.iter().zip_eq(row).map(|(a, b)| **a * *b).sum::<GC::EF>();
++            }
++            *batch = acc;
++        });
++        drop(parts);
+ 
+         let batched_eval_claim = evaluation_claims
+             .iter()

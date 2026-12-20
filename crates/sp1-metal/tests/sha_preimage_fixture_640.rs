@@ -608,37 +608,42 @@ fn main() {
         "build 6.4.0 GPU evidence probe",
     );
     let probe_bin = target_dir.join("release/sp1-metal-640-evidence-probe");
+    let clean_probe_cmd = || {
+        let mut cmd = Command::new(&probe_bin);
+        for (k, _) in std::env::vars() {
+            if k.starts_with("SP1_METAL_") {
+                cmd.env_remove(&k);
+            }
+        }
+        cmd
+    };
 
-    // Default environment (no SP1_METAL_* vars).
+    // Default environment (no inherited SP1_METAL_* vars, including SP1_METAL_UPLOAD_CACHE).
+    let mut default_cmd = clean_probe_cmd();
     run_checked(
-        Command::new(&probe_bin)
-            .env_remove("SP1_METAL_MIN_ENTRIES")
-            .env_remove("SP1_METAL_MIN_LAYER")
-            .env_remove("SP1_METAL_AIR_MIN_PAIRS")
-            .env_remove("SP1_METAL_MERKLE")
-            .env_remove("SP1_METAL_GKR_ROUND")
-            .env_remove("SP1_METAL_BATCH"),
+        &mut default_cmd,
         "run 6.4.0 GPU evidence probe (default env)",
     );
 
     // Attempted threshold bypass via env vars must be clamped and still dispatch on GPU.
+    let mut clamped_cmd = clean_probe_cmd();
+    clamped_cmd
+        .env("SP1_METAL_MIN_ENTRIES", "999999999")
+        .env("SP1_METAL_MIN_LAYER", "999999999")
+        .env("SP1_METAL_AIR_MIN_PAIRS", "999999999");
     run_checked(
-        Command::new(&probe_bin)
-            .env("SP1_METAL_MIN_ENTRIES", "999999999")
-            .env("SP1_METAL_MIN_LAYER", "999999999")
-            .env("SP1_METAL_AIR_MIN_PAIRS", "999999999")
-            .env_remove("SP1_METAL_MERKLE")
-            .env_remove("SP1_METAL_GKR_ROUND")
-            .env_remove("SP1_METAL_BATCH"),
+        &mut clamped_cmd,
         "run 6.4.0 GPU evidence probe (clamped env override)",
     );
 
     // Parity check mode: verifies GPU-vs-genuine-CPU Merkle and GKR batch/round checks.
+    let mut parity_cmd = clean_probe_cmd();
+    parity_cmd
+        .env("SP1_METAL_MERKLE", "check")
+        .env("SP1_METAL_GKR_ROUND", "check")
+        .env("SP1_METAL_BATCH", "check");
     run_checked(
-        Command::new(&probe_bin)
-            .env("SP1_METAL_MERKLE", "check")
-            .env("SP1_METAL_GKR_ROUND", "check")
-            .env("SP1_METAL_BATCH", "check"),
+        &mut parity_cmd,
         "run 6.4.0 GPU evidence probe (true GPU-vs-CPU parity mode)",
     );
 }

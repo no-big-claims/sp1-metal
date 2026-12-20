@@ -141,6 +141,10 @@ fn validate_tree_bounds(widths: &[usize], rows: usize) -> Option<(usize, usize, 
         .expect("merkle padded height overflow");
     u32::try_from(rows).expect("merkle rows exceeds u32 shader index range");
     u32::try_from(total_width).expect("merkle total width exceeds u32 shader index range");
+    assert!(
+        total_width <= (u32::MAX - 7) as usize,
+        "merkle total width exceeds u32 sponge chunk loop range"
+    );
     u32::try_from(padded).expect("merkle padded height exceeds u32 shader index range");
     // `merkle_leaves` writes `digests[gid * 8u + i]` and `merkle_compress` reads
     // `children[(2u * gid + 1u) * 8u + i]` in 32-bit `uint`, requiring `padded * 8 <= u32::MAX`.
@@ -466,5 +470,11 @@ mod tests {
     fn rejects_padded_digest_indices_exceeding_u32_shader_index_range() {
         // rows = (1<<29) + 1 -> padded = 1<<30 -> padded * 8 = 1<<33 > u32::MAX.
         let _ = validate_tree_bounds(&[1], (1usize << 29) + 1);
+    }
+
+    #[test]
+    #[should_panic(expected = "merkle total width exceeds u32 sponge chunk loop range")]
+    fn rejects_single_row_width_wrapping_sponge_chunk_loop() {
+        let _ = validate_tree_bounds(&[(u32::MAX - 6) as usize], 1);
     }
 }

@@ -135,12 +135,16 @@ kernel void merkle_leaves(device const uint* rows [[buffer(0)]],
         s[i] = 0u;
     }
     device const uint* row = rows + gid * width;
-    for (uint base = 0; base < width; base += 8u) {
-        uint take = min(8u, width - base);
+    uint base = 0u;
+    uint remaining = width;
+    while (remaining > 0u) {
+        uint take = min(8u, remaining);
         for (uint i = 0; i < take; i++) {
             s[i] = row[base + i];
         }
         p2_permute(s, rc);
+        remaining -= take;
+        base += take;
     }
     for (uint i = 0; i < 8; i++) {
         digests[gid * 8u + i] = s[i];

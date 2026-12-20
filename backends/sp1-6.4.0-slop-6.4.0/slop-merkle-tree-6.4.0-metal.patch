@@ -25,7 +25,7 @@ diff --git a/src/p3sync.rs b/src/p3sync.rs
  };
  
  use itertools::Itertools;
-+use metal_bn254_poseidon2::{Fr as MetalFr, MetalPoseidon2};
++use metal_bn254_poseidon2::MetalPoseidon2;
 +use metal_koalabear_poseidon2::{Digest8 as MetalKoalaDigest, MetalKoalaBearPoseidon2};
  use p3_merkle_tree::{compress_and_inject, first_digest_layer};
  use serde::{Deserialize, Serialize};
@@ -77,7 +77,7 @@ diff --git a/src/p3sync.rs b/src/p3sync.rs
          loop {
              let prev_layer = digest_layers.last().unwrap().as_slice();
              if prev_layer.len() == 1 {
-@@ -170,6 +185,223 @@ where
+@@ -170,6 +185,212 @@ where
      }
  }
  
@@ -166,15 +166,13 @@ diff --git a/src/p3sync.rs b/src/p3sync.rs
 +    PW: PackedValue + 'static,
 +    PW::Value: 'static,
 +{
-+    if std::env::var("SP1_METAL_INNER_MERKLE").as_deref() == Ok("1")
-+        && DIGEST_ELEMS == 8
++    if DIGEST_ELEMS == 8
 +        && TypeId::of::<P::Scalar>() == TypeId::of::<KoalaBear>()
 +        && TypeId::of::<PW::Value>() == TypeId::of::<KoalaBear>()
 +    {
 +        return metal_koalabear_digest_layers::<P, PW, DIGEST_ELEMS>(matrices);
 +    }
-+    if std::env::var("SP1_METAL_OUTER_MERKLE").as_deref() != Ok("1")
-+        || DIGEST_ELEMS != 1
++    if DIGEST_ELEMS != 1
 +        || TypeId::of::<P::Scalar>() != TypeId::of::<KoalaBear>()
 +        || TypeId::of::<PW::Value>() != TypeId::of::<Bn254Fr>()
 +    {
@@ -191,19 +189,10 @@ diff --git a/src/p3sync.rs b/src/p3sync.rs
 +        let gpu = guard.get_or_insert_with(|| {
 +            MetalPoseidon2::new().expect("SP1 Metal outer Merkle initialization failed")
 +        });
-+        let mut first_layer = gpu
-+            .hash_rows_raw(values.as_ref(), height, width)
-+            .expect("SP1 Metal outer Merkle dispatch failed");
-+        first_layer.resize(height.next_power_of_two(), MetalFr::default());
++        let layers = gpu
++            .build_tree_raw(values.as_ref(), height, width)
++            .expect("SP1 Metal outer Merkle tree dispatch failed");
 +        let leaves_elapsed = started.elapsed();
-+
-+        let mut layers = vec![first_layer];
-+        while layers.last().unwrap().len() > 1 {
-+            let parents = gpu
-+                .compress_pairs(layers.last().unwrap())
-+                .expect("SP1 Metal outer Merkle compression failed");
-+            layers.push(parents);
-+        }
 +        (layers, leaves_elapsed, gpu.device_name().to_string())
 +    });
 +
@@ -301,7 +290,7 @@ diff --git a/src/p3sync.rs b/src/p3sync.rs
  impl<P, PW, GC, const DIGEST_ELEMS: usize> ComputeTcsOpenings<GC, CpuBackend>
      for FieldMerkleTreeProver<P, PW, GC, DIGEST_ELEMS>
  where
-@@ -303,4 +535,25 @@ mod tests {
+@@ -303,4 +524,25 @@ mod tests {
          )
          .unwrap();
      }

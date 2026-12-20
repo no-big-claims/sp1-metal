@@ -1,23 +1,15 @@
-# SP1 6.4.0 / SLOP 6.4.0 Overlay Provenance
+# Provenance for `sp1-6.4.0-slop-6.4.0`
 
-This backend specification builds a zero-fuzz Cargo patch overlay on top of
-checksum-pinned crates.io releases for SP1 `6.4.0` and SLOP `6.4.0`.
+This backend combines:
 
-## Upstream Sources
-
-- **SP1 & SLOP `6.4.0`** — Succinct Labs (`MIT OR Apache-2.0`),
-  `https://github.com/succinctlabs/sp1`
-- **Plonky3 `0.4.3-succinct`** — The Plonky3 Authors (`MIT OR Apache-2.0`),
-  `https://github.com/Plonky3/Plonky3`
-- **Hashberg SP1 Metal `v1.0.0`** — Hashberg Ltd (`MIT OR Apache-2.0`),
-  `https://github.com/hashberg-io/sp1-metal`, commit
-  `ff254ad2eaa0e5af113c4432fee69a86a5034ba5` (inner SP1 Metal acceleration,
-  integrated stage-by-stage with separate `import` and `harden` commits)
-
-## Patch Ledger
-
-| Patch | Pristine crates.io archive SHA-256 | Origin | No Big Claims changes |
-| --- | --- | --- | --- |
-| `sp1-prover-6.4.0-wrap-pk-cache.patch` | `a423e8b3d8a6346ef16103e0175e35fa1ca578daa136c4ebd7051a4c9f25b4e5` | No Big Claims | Retain `WrapProver` proving key across setup and call `prove_shard_with_pk`, preserving `6.4.0` permit duration accounting |
-| `sp1-recursion-gnark-ffi-6.4.0-native-helper.patch` | `e470a218ab7e27fa039ce550e355855a0bad071b563403c2b87696150c2f218e` | No Big Claims | Direct checksum-verified native `gnark-cli-macos` helper execution with `metal-dispatch-hooks` launch observation |
-| `slop-merkle-tree-6.4.0-metal.patch` | `9afe290c55814c02447b1808ef9f5a8cf9cd685d9cc32d0fa52da570a63fbe59` | No Big Claims | Metal BN254 outer Merkle hashing (and KoalaBear inner fallback prior to Stage 3a `MetalMerkleProver`) |
+1. **Upstream Succinct SP1 / SLOP 6.4.0** (crates.io archives pinned by SHA-256 in `overlay.json`, MIT OR Apache-2.0).
+2. **No Big Claims outer Groth16 & integrity stack** (MIT OR Apache-2.0):
+   - `sp1-prover-6.4.0-wrap-pk-cache.patch` — caches `WrapProver` proving keys across runs.
+   - `sp1-recursion-gnark-ffi-6.4.0-native-helper.patch` — dispatches BN254 Groth16 proving to the checksum-pinned native `gnark-cli-macos` Metal helper.
+   - `slop-merkle-tree-6.4.0-metal.patch` — routes outer BN254 Poseidon2 Merkle trees unconditionally to `rust/metal-bn254-poseidon2` single-submission whole-tree `build_tree_raw`.
+   - `metal-dispatch-hooks` authenticated telemetry, mandatory `MTLCommandBufferStatus::Completed` + Objective-C `NSError` diagnostics, and build-time embedded `.metallib` compilation.
+3. **Hashberg inner Metal engine components** (`hashberg-io/sp1-metal` `v1.0.0`, commit `ff254ad2eaa0e5af113c4432fee69a86a5034ba5`, MIT OR Apache-2.0), hardened by No Big Claims:
+   - `rust/metal-core` — imported from `crates/sp1-metal-core`; hardened to check `MTLCommandBufferStatus::Completed` + `NSError`, wire `metal-dispatch-hooks`, and disable unsafe deferred/pointer-reuse toggles (`SP1_METAL_DEFER`, `SP1_METAL_REUSE`).
+   - `kernels/metal/shaders/koalabear_field.h`, `koalabear_merkle.metal`, `koalabear_dft.metal` — imported from `crates/sp1-metal-probes/src/shaders.metal` and `crates/vendor/slop-dft/src/shaders.metal`; compiled at build time into embedded `.metallib` archives.
+   - `rust/metal-koalabear-commit` + `sp1-hypercube-6.4.0-metal.patch` (`src/prover/metal_tcs.rs`) — imported from `crates/sp1-metal-probes/src/commit.rs` and `crates/vendor/sp1-hypercube/src/prover/metal_tcs.rs`; hardened for embedded `.metallib`, mandatory GPU execution (no CPU disable switch), and `inner-merkle` telemetry.
+   - `rust/metal-koalabear-dft` + `slop-dft-6.4.0-metal.patch` — imported from `crates/vendor/slop-dft/src/metal.rs`; hardened for embedded `.metallib`, mandatory GPU execution (no CPU disable switch or silent fallback), fixed input-byte telemetry double-count, and `inner-merkle` telemetry.

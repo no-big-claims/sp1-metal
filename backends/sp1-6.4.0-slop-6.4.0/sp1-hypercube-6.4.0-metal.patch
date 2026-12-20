@@ -1,0 +1,272 @@
+diff --git a/Cargo.toml b/Cargo.toml
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -64,6 +64,12 @@ features = [
+ [dependencies.itertools]
+ version = "0.14.0"
+ 
++[dependencies.metal-core]
++path = "__SP1_METAL_CORE_CRATE__"
++
++[dependencies.metal-koalabear-commit]
++path = "__SP1_METAL_KOALABEAR_COMMIT_CRATE__"
++
+ [dependencies.num-bigint]
+ version = "0.4.6"
+ default-features = false
+diff --git a/var/folders/kz/9jp0zd8x45s4mtzdzf3ccnc80000gn/T/tmp54_2ne8m/sp1-hypercube-6.4.0/src/prover/metal_tcs.rs b/src/prover/metal_tcs.rs
+new file mode 100644
+--- /dev/null
++++ b/src/prover/metal_tcs.rs
+@@ -0,0 +1,222 @@
++// SPDX-License-Identifier: MIT OR Apache-2.0
++// Origin: hashberg-io/sp1-metal v1.0.0 (ff254ad2eaa0e5af113c4432fee69a86a5034ba5),
++// crates/vendor/sp1-hypercube/src/prover/metal_tcs.rs — hardened by No Big Claims
++// to enforce mandatory GPU execution (no CPU disable switch or silent fallback)
++// while keeping SP1_METAL_MERKLE=check parity verification.
++
++use std::borrow::Borrow;
++use std::convert::Infallible;
++use std::mem::ManuallyDrop;
++use std::sync::{Mutex, OnceLock};
++use std::time::Instant;
++
++use slop_algebra::AbstractField;
++use slop_alloc::CpuBackend;
++use slop_challenger::IopCtx;
++use slop_commit::Message;
++use slop_futures::OwnedBorrow;
++use slop_koala_bear::KoalaBearDegree4Duplex;
++use slop_merkle_tree::{
++    ComputeTcsOpenings, FieldMerkleTreeDigests, MerkleTreeTcs, MerkleTreeTcsProof,
++    Poseidon2KoalaBear16Prover, TensorCsProver,
++};
++use slop_symmetric::{CryptographicHasher, PseudoCompressionFunction};
++use slop_tensor::Tensor;
++use sp1_primitives::{SP1Field, SP1GlobalContext};
++
++type Digest = <SP1GlobalContext as IopCtx>::Digest;
++type Digests = FieldMerkleTreeDigests<SP1Field, 8>;
++type Data = (Digests, Digest, usize, usize);
++
++#[derive(Clone, Copy, Default)]
++struct CommitStatsInner {
++    commits: usize,
++    on_gpu: usize,
++    seconds: f64,
++    rows: u64,
++}
++
++pub struct CommitStats {
++    inner: Mutex<CommitStatsInner>,
++}
++
++impl CommitStats {
++    fn record(&self, secs: f64, rows: usize, on_gpu: bool) {
++        let mut s = self.inner.lock().expect("stats poisoned");
++        s.commits += 1;
++        s.on_gpu += usize::from(on_gpu);
++        s.seconds += secs;
++        s.rows += rows as u64;
++    }
++
++    /// Returns `(commitments, gpu_commitments, thread_seconds, rows)`.
++    #[must_use]
++    pub fn counts(&self) -> (usize, usize, f64, u64) {
++        let s = *self.inner.lock().expect("stats poisoned");
++        (s.commits, s.on_gpu, s.seconds, s.rows)
++    }
++}
++
++/// Process-wide inner Merkle commitment statistics.
++pub static COMMIT_STATS: CommitStats = CommitStats {
++    inner: Mutex::new(CommitStatsInner { commits: 0, on_gpu: 0, seconds: 0.0, rows: 0 }),
++};
++
++fn check_enabled() -> bool {
++    static CHECK: OnceLock<bool> = OnceLock::new();
++    *CHECK.get_or_init(|| std::env::var("SP1_METAL_MERKLE").as_deref() == Ok("check"))
++}
++
++fn first_disagreement(gpu: &[Vec<[SP1Field; 8]>], cpu: &[Vec<[SP1Field; 8]>]) -> Option<String> {
++    if gpu.len() != cpu.len() {
++        return Some(format!("{} layers against {}", gpu.len(), cpu.len()));
++    }
++    for (l, (a, b)) in gpu.iter().zip(cpu).enumerate() {
++        if a.len() != b.len() {
++            return Some(format!("layer {l} has {} digests against {}", a.len(), b.len()));
++        }
++        if let Some(i) = a.iter().zip(b).position(|(x, y)| x != y) {
++            return Some(format!(
++                "layer {l} digest {i} of {}: GPU {:?}, CPU {:?}",
++                a.len(),
++                a[i],
++                b[i]
++            ));
++        }
++    }
++    None
++}
++
++/// Commits inner KoalaBear tensors with the whole Merkle tree built on Apple Metal.
++#[derive(Clone)]
++pub struct MetalMerkleProver {
++    inner: Poseidon2KoalaBear16Prover,
++    tcs: MerkleTreeTcs<SP1GlobalContext>,
++}
++
++impl std::fmt::Debug for MetalMerkleProver {
++    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++        write!(f, "MetalMerkleProver")
++    }
++}
++
++impl Default for MetalMerkleProver {
++    fn default() -> Self {
++        assert!(
++            metal_koalabear_commit::available(),
++            "mandatory Apple Metal device unavailable for SP1 inner Merkle proving"
++        );
++        let (hasher, compressor) = KoalaBearDegree4Duplex::default_hasher_and_compressor();
++        let tcs = MerkleTreeTcs { hasher, compressor };
++        Self { inner: Poseidon2KoalaBear16Prover::new(tcs.clone()), tcs }
++    }
++}
++
++fn as_field(layer: Vec<[u32; 8]>) -> Vec<[SP1Field; 8]> {
++    let mut layer = ManuallyDrop::new(layer);
++    // SAFETY: SP1Field (KoalaBear) is repr(transparent) over its Montgomery u32 word.
++    unsafe {
++        Vec::from_raw_parts(
++            layer.as_mut_ptr().cast::<[SP1Field; 8]>(),
++            layer.len(),
++            layer.capacity(),
++        )
++    }
++}
++
++impl TensorCsProver<SP1GlobalContext, CpuBackend> for MetalMerkleProver {
++    type ProverError = Infallible;
++    type ProverData = Data;
++
++    fn commit_tensors<T>(
++        &self,
++        tensors: Message<T>,
++    ) -> Result<(Digest, Self::ProverData), Self::ProverError>
++    where
++        T: OwnedBorrow<Tensor<SP1Field, CpuBackend>>,
++    {
++        let start = Instant::now();
++        let borrowed: Vec<&Tensor<SP1Field, CpuBackend>> = tensors
++            .iter()
++            .map(|t| {
++                let t: &T = t.borrow();
++                t.borrow()
++            })
++            .collect();
++        let rows = borrowed.first().map_or(0, |t| t.sizes()[0]);
++        let uniform = borrowed.iter().all(|t| t.sizes()[0] == rows);
++        let total_width: usize = borrowed.iter().map(|t| t.sizes()[1]).sum();
++
++        let _phase = metal_core::stats::enter(metal_core::stats::Phase::Commit);
++        if uniform {
++            let words: Vec<(&[u32], usize)> = borrowed
++                .iter()
++                .map(|t| {
++                    let s = t.as_slice();
++                    // SAFETY: SP1Field is repr(transparent) over its Montgomery word.
++                    let w = unsafe {
++                        std::slice::from_raw_parts(s.as_ptr().cast::<u32>(), s.len())
++                    };
++                    (w, t.sizes()[1])
++                })
++                .collect();
++            let built = metal_koalabear_commit::digest_layers(&words, rows);
++            drop(words);
++            if let Some(layers) = built {
++                let layers: Vec<Vec<[SP1Field; 8]>> = layers.into_iter().map(as_field).collect();
++                let root = layers.last().expect("a tree has a root")[0];
++                let log_height = rows.next_power_of_two().ilog2() as usize;
++                let shape = self.tcs.hasher.hash_iter([
++                    SP1Field::from_canonical_usize(log_height),
++                    SP1Field::from_canonical_usize(total_width),
++                ]);
++                let commitment = self.tcs.compressor.compress([root, shape]);
++                if check_enabled() {
++                    drop(borrowed);
++                    let (cpu_commitment, cpu_data) = self.inner.commit_tensors(tensors)?;
++                    let disagreement = first_disagreement(&layers, &cpu_data.0.digest_layers);
++                    assert!(
++                        disagreement.is_none(),
++                        "metal merkle disagrees with the CPU over {rows} rows of total                          width {total_width}: {}",
++                        disagreement.unwrap()
++                    );
++                    assert_eq!(
++                        (commitment, root, log_height, total_width),
++                        (cpu_commitment, cpu_data.1, cpu_data.2, cpu_data.3),
++                        "metal merkle agrees layer by layer but publishes a different                          commitment over {rows} rows"
++                    );
++                    COMMIT_STATS.record(start.elapsed().as_secs_f64(), rows, true);
++                    return Ok((cpu_commitment, cpu_data));
++                }
++                let digests = Digests { digest_layers: std::sync::Arc::new(layers) };
++                COMMIT_STATS.record(start.elapsed().as_secs_f64(), rows, true);
++                return Ok((commitment, (digests, root, log_height, total_width)));
++            }
++        }
++        drop(borrowed);
++        let out = self.inner.commit_tensors(tensors);
++        COMMIT_STATS.record(start.elapsed().as_secs_f64(), rows, false);
++        out
++    }
++
++    fn prove_openings_at_indices(
++        &self,
++        data: Self::ProverData,
++        indices: &[usize],
++    ) -> Result<MerkleTreeTcsProof<Digest>, Self::ProverError> {
++        self.inner.prove_openings_at_indices(data, indices)
++    }
++}
++
++impl ComputeTcsOpenings<SP1GlobalContext, CpuBackend> for MetalMerkleProver {
++    fn compute_openings_at_indices<T>(
++        &self,
++        tensors: Message<T>,
++        indices: &[usize],
++    ) -> Tensor<SP1Field, CpuBackend>
++    where
++        T: OwnedBorrow<Tensor<SP1Field, CpuBackend>>,
++    {
++        self.inner.compute_openings_at_indices(tensors, indices)
++    }
++}
+diff --git a/src/prover/mod.rs b/src/prover/mod.rs
+--- a/src/prover/mod.rs
++++ b/src/prover/mod.rs
+@@ -2,11 +2,12 @@
+ 
+ mod cpu;
+ mod memory_permit;
++mod metal_tcs;
+ mod permits;
+ mod shard;
+ mod simple;
+ mod trace;
+-mod zerocheck;
++pub mod zerocheck;
+ 
+ pub use cpu::*;
+ pub use memory_permit::*;
+@@ -19,7 +20,10 @@ use sp1_primitives::{SP1ExtensionField, SP1Field, SP1GlobalContext, SP1OuterGlob
+ pub use trace::*;
+ pub use zerocheck::*;
+ 
+-pub use slop_merkle_tree::Poseidon2KoalaBear16Prover as SP1MerkleTreeProver;
++pub use metal_tcs::{MetalMerkleProver, COMMIT_STATS};
++
++/// Inner SP1 Merkle committer backed by Apple Metal.
++pub type SP1MerkleTreeProver = MetalMerkleProver;
+ 
+ #[allow(clippy::disallowed_types)]
+ /// The CPU prover components for a jagged PCS prover in SP1.

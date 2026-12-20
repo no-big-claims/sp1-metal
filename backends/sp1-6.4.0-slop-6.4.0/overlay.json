@@ -5,7 +5,10 @@
   "slop_version": "6.4.0",
   "target": "aarch64-apple-darwin",
   "kernel_bindings": {
+    "__SP1_METAL_CORE_CRATE__": "rust/metal-core",
     "__SP1_METAL_BN254_POSEIDON2_CRATE__": "rust/metal-bn254-poseidon2",
+    "__SP1_METAL_KOALABEAR_COMMIT_CRATE__": "rust/metal-koalabear-commit",
+    "__SP1_METAL_KOALABEAR_DFT_CRATE__": "rust/metal-koalabear-dft",
     "__SP1_METAL_KOALABEAR_POSEIDON2_CRATE__": "rust/metal-koalabear-poseidon2",
     "__SP1_METAL_DISPATCH_HOOKS_CRATE__": "crates/metal-dispatch-hooks"
   },
@@ -27,6 +30,18 @@
       "version": "6.4.0",
       "upstream_sha256": "9afe290c55814c02447b1808ef9f5a8cf9cd685d9cc32d0fa52da570a63fbe59",
       "patch": "slop-merkle-tree-6.4.0-metal.patch"
+    },
+    {
+      "package": "slop-dft",
+      "version": "6.4.0",
+      "upstream_sha256": "cb7f508dd516fa67da538d2efd61fafc70164786953b032d0ce7558288ec8df1",
+      "patch": "slop-dft-6.4.0-metal.patch"
+    },
+    {
+      "package": "sp1-hypercube",
+      "version": "6.4.0",
+      "upstream_sha256": "aab3b0ba307c635c80725243d9a190d509ae9b4d42326de56acd4110e186671c",
+      "patch": "sp1-hypercube-6.4.0-metal.patch"
     }
   ]
 }

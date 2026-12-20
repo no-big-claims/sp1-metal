@@ -1,0 +1,71 @@
+diff --git a/Cargo.toml b/Cargo.toml
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -35,6 +35,9 @@ repository = "https://github.com/succinctlabs/sp1"
+ name = "slop_dft"
+ path = "src/lib.rs"
+ 
++[dependencies.metal-koalabear-dft]
++path = "__SP1_METAL_KOALABEAR_DFT_CRATE__"
++
+ [dependencies.p3-dft]
+ version = "=0.4.3-succinct"
+ 
+diff --git a/src/p3.rs b/src/p3.rs
+--- a/src/p3.rs
++++ b/src/p3.rs
+@@ -23,6 +23,33 @@ impl<F: TwoAdicField> Dft<F, CpuBackend> for Radix2DitParallel {
+         assert_eq!(dst.sizes().len(), 2);
+         assert_eq!(dim, 0, "Radix2DitParallel only supports DFT along the first dimension");
+ 
++        let checked = {
++            let (rows, cols) = (src.sizes()[0], src.sizes()[1]);
++            let total = (rows << log_blowup) * cols;
++            assert_eq!(dst.total_len(), total, "destination is not the codeword's shape");
++            let ran = unsafe {
++                metal_koalabear_dft::coset_dft_into_raw(
++                    src.as_slice(),
++                    rows,
++                    cols,
++                    dst.as_mut_ptr(),
++                    dst.storage.capacity(),
++                    shift,
++                    log_blowup,
++                    ordering == DftOrdering::BitReversed,
++                    dim,
++                )
++            };
++            if ran {
++                // SAFETY: `coset_dft_into_raw` initialized every element of the codeword.
++                unsafe { dst.storage.set_len(total) };
++                if !metal_koalabear_dft::checking() {
++                    return Ok(());
++                }
++            }
++            ran.then(|| dst.as_slice().to_vec())
++        };
++
+         let dst_matrix = std::mem::take(dst);
+         let mut dst_matrix: slop_matrix::dense::RowMajorMatrix<F> = dst_matrix.try_into().unwrap();
+ 
+@@ -44,6 +71,20 @@ impl<F: TwoAdicField> Dft<F, CpuBackend> for Radix2DitParallel {
+         let mut result_tensor: Tensor<F, CpuBackend> = result_matrix.into();
+         std::mem::swap(dst, &mut result_tensor);
+ 
++        if let Some(from_gpu) = checked {
++            assert_eq!(
++                from_gpu.len(),
++                dst.as_slice().len(),
++                "metal encode produced a codeword of the wrong length"
++            );
++            let at = from_gpu.iter().zip(dst.as_slice()).position(|(a, b)| a != b);
++            assert!(
++                at.is_none(),
++                "metal encode disagrees with the CPU at index {}",
++                at.unwrap()
++            );
++        }
++
+         Ok(())
+     }
+ }
